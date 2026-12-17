@@ -2,9 +2,14 @@ package broker
 
 import (
 	"context"
+	"errors"
 
 	"github.com/mt-use/mtused/internal/protocol"
 )
+
+// ErrForcedLogout is terminal: Cmd15 means the server killed this
+// session. Callers must preserve it and must not retry/re-login.
+var ErrForcedLogout = errors.New("forced logout by server (cmd 15); not re-logging in automatically")
 
 type Snapshot struct {
 	Account   *protocol.Account        `json:"account"`
@@ -53,6 +58,7 @@ type Session interface {
 	PlaceOrder(context.Context, OrderRequest) (*protocol.TradeResult, error)
 	ClosePosition(context.Context, int64, float64) (*protocol.TradeResult, error)
 	ModifyPosition(context.Context, int64, float64, float64) (*protocol.TradeResult, error)
+	ModifyOrder(context.Context, int64, float64, float64, float64) (*protocol.TradeResult, error)
 	CancelOrder(context.Context, int64) (*protocol.TradeResult, error)
 	Close() error
 }

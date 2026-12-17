@@ -1,0 +1,9 @@
+[Unit]
+Description=Start MT5 when terminal64.exe is provided
+
+[Path]
+PathExists=__MT5_WINE_ROOT__/MT5/terminal64.exe
+Unit=mt5-terminal.service
+
+[Install]
+WantedBy=multi-user.target

@@ -1,4 +1,6 @@
+import fs from 'node:fs';
 import { safetyError, validationError } from './errors.js';
+import { assertPrivateCredentialFile } from './accounts.js';
 import {
   deleteSessionState, loadOrCreateDeviceId, loadSessionState, saveSessionState, usableToken,
 } from './session-state.js';
@@ -62,13 +64,18 @@ export class AuthState {
   }
 
   hasPassword() {
-    return Boolean(this.env.MT5_PASSWORD);
+    return Boolean(this.env.MT5_PASSWORD || this.env.MT5_PASSWORD_FILE);
   }
 
   password() {
-    const password = this.env.MT5_PASSWORD;
+    let password = this.env.MT5_PASSWORD;
+    if (!password && this.env.MT5_PASSWORD_FILE) {
+      assertPrivateCredentialFile(this.env.MT5_PASSWORD_FILE);
+      const raw = fs.readFileSync(this.env.MT5_PASSWORD_FILE, 'utf8').trim();
+      password = raw.startsWith('{') ? String(JSON.parse(raw).password || '') : raw;
+    }
     if (!password) {
-      throw safetyError('MT5_PASSWORD is not set. Supply it only through the process environment, never chat or CLI arguments.');
+      throw safetyError('MT5_PASSWORD is not set. Supply it only through the process environment or a private MT5_PASSWORD_FILE, never chat or CLI arguments.');
     }
     if (Buffer.byteLength(password, 'utf16le') > 64) {
       throw validationError('MT5_PASSWORD exceeds the direct protocol login field limit (32 UTF-16 code units).');

@@ -38,6 +38,8 @@ type DirectSession struct {
 	serverOffset  int64
 	reconnectMu   sync.Mutex
 	reconnecting  bool
+	starting      bool
+	deadErr       error
 	bookSeeded    bool
 	closing       bool
 }
@@ -63,6 +65,24 @@ func timeframeValue(name string) (uint16, int, error) {
 }
 
 func (d *DirectSession) Start(ctx context.Context) error {
+	d.reconnectMu.Lock()
+	if d.deadErr != nil {
+		err := d.deadErr
+		d.reconnectMu.Unlock()
+		return err
+	}
+	if d.starting || d.reconnecting {
+		d.reconnectMu.Unlock()
+		return errors.New("MT5 session start already in progress")
+	}
+	d.starting = true
+	d.closing = false
+	d.reconnectMu.Unlock()
+	defer func() {
+		d.reconnectMu.Lock()
+		d.starting = false
+		d.reconnectMu.Unlock()
+	}()
 	login, err := strconv.ParseUint(os.Getenv("MT5_LOGIN"), 10, 64)
 	if err != nil || login == 0 {
 		return errors.New("MT5_LOGIN is required")
@@ -117,8 +137,14 @@ func (d *DirectSession) Start(ctx context.Context) error {
 	// retries Start in-process, and a leaked connected session would
 	// mean a second broker connection (and login) beside the retry.
 	fail := func(err error) error {
+		d.reconnectMu.Lock()
+		deadErr := d.deadErr
+		d.reconnectMu.Unlock()
+		if deadErr != nil {
+			err = deadErr
+		}
 		if d.session != nil {
-			d.session.close()
+			d.session.closeWithError(err)
 			d.session = nil
 		}
 		return err
@@ -154,7 +180,17 @@ func (d *DirectSession) Start(ctx context.Context) error {
 // must not spawn another login.
 func (d *DirectSession) wireOnClose(session *mt5Session) {
 	session.onClose = func(err error) {
-		if d.closing || d.session != session {
+		d.reconnectMu.Lock()
+		blocked := d.closing || d.starting || d.deadErr != nil
+		d.reconnectMu.Unlock()
+		if blocked || d.session != session {
+			// During initial Start, bootstrap owns recovery: spawning
+			// reconnect here raced Start, created a second connection/
+			// login, and could trigger Cmd15. Start returns the root
+			// error and the daemon decides whether a retry is allowed.
+			if !d.closing && d.session == session {
+				d.emit("connection_error", map[string]any{"error": err.Error(), "phase": "start"})
+			}
 			return
 		}
 		d.emit("connection_error", map[string]any{"error": err.Error()})
@@ -313,9 +349,23 @@ func (d *DirectSession) startHeartbeat() {
 		}
 	}()
 }
+func (d *DirectSession) terminalOr(err error) error {
+	d.reconnectMu.Lock()
+	defer d.reconnectMu.Unlock()
+	if d.deadErr != nil {
+		return d.deadErr
+	}
+	return err
+}
+
 func (d *DirectSession) reconnect(ctx context.Context) error {
 	d.reconnectMu.Lock()
-	if d.reconnecting || d.closing {
+	if d.deadErr != nil {
+		err := d.deadErr
+		d.reconnectMu.Unlock()
+		return err
+	}
+	if d.reconnecting || d.starting || d.closing {
 		d.reconnectMu.Unlock()
 		return nil
 	}
@@ -335,19 +385,20 @@ func (d *DirectSession) reconnect(ctx context.Context) error {
 	d.wireOnClose(d.session)
 	d.session.cookie = d.cookie
 	if err := d.session.connect(ctx); err != nil {
-		return err
+		return d.terminalOr(err)
 	}
 	d.cookie = d.session.cookie
 	if usableToken(d.token) {
 		d.persistSession()
 	}
 	if err := d.authenticate(ctx); err != nil {
-		return err
+		return d.terminalOr(err)
 	}
 	if err := d.refreshSymbols(ctx); err != nil {
-		return err
+		return d.terminalOr(err)
 	}
 	_, err := d.Snapshot(ctx)
+	err = d.terminalOr(err)
 	if err == nil {
 		d.emit("reconnected", map[string]any{"server": d.endpoint.Server})
 	}
@@ -356,19 +407,41 @@ func (d *DirectSession) reconnect(ctx context.Context) error {
 
 func (d *DirectSession) dispatch(frame *protocol.Frame) {
 	if frame.Cmd == protocol.CmdLoginStatus {
-		// Cmd 15 is the server's forced-logout / session-expiry push:
-		// the session is dead server-side. Stop the heartbeat and do
-		// NOT auto-reconnect or re-login — hammering a fresh login
-		// after a forced logout is exactly the churn prop analytics
-		// punish. Surface it and let the operator decide.
+		// Cmd 15 is a login-status push, not automatically a forced
+		// logout: Exness sends it during every successful token resume
+		// with status=0 and a u32 payload of 0, immediately before the
+		// Cmd28 login reply. Treating that as session death (PR #1)
+		// closed the socket locally during bootstrap and surfaced only
+		// "WSS connection is closed". A zero login state is the healthy
+		// notification; a nonzero state is terminal forced logout /
+		// session expiry: stop heartbeat and never auto-re-login.
+		if len(frame.Payload) >= 4 && binary.LittleEndian.Uint32(frame.Payload[:4]) == 0 {
+			d.emit("login_status", map[string]any{"status": frame.Status, "state": 0, "payload_len": len(frame.Payload)})
+			return
+		}
+		deadErr := fmt.Errorf("%w (status=%d)", ErrForcedLogout, frame.Status)
+		d.reconnectMu.Lock()
 		d.closing = true
+		if d.deadErr == nil {
+			d.deadErr = deadErr
+		} else {
+			deadErr = d.deadErr
+		}
+		d.reconnectMu.Unlock()
 		if d.stopHeartbeat != nil {
 			close(d.stopHeartbeat)
 			d.stopHeartbeat = nil
 		}
-		d.emit("session_dead", map[string]any{"reason": "login_status_push", "status": frame.Status})
+		payload := map[string]any{"reason": "login_status_push", "status": frame.Status, "error": deadErr.Error(), "payload_len": len(frame.Payload)}
+		if len(frame.Payload) >= 4 {
+			payload["payload_u32_0"] = binary.LittleEndian.Uint32(frame.Payload[:4])
+		}
+		if len(frame.Payload) >= 8 {
+			payload["payload_u32_1"] = binary.LittleEndian.Uint32(frame.Payload[4:8])
+		}
+		d.emit("session_dead", payload)
 		if d.session != nil {
-			d.session.close()
+			d.session.closeWithError(deadErr)
 		}
 		return
 	}
@@ -717,7 +790,34 @@ func cancelTradeRequest(order protocol.Order) protocol.TradeRequest {
 	}
 }
 
+// validatePlaceOrderType rejects ambiguous order requests before any
+// network call. In particular, a market type ("buy"/"sell") combined with a
+// pending_type must never silently degrade into a market deal at the live
+// quote: on 2026-12-17 a sell-limit retarget sent as type="sell" +
+// pending_type="sell-limit" market-sold at 3672.851 instead of resting at
+// 3683.4 and had to be closed immediately at a loss.
+func validatePlaceOrderType(order OrderRequest) error {
+	if order.PendingType != "" && order.Type != "pending" {
+		return fmt.Errorf("pending_type %q requires type \"pending\", got %q: refusing to place a market order", order.PendingType, order.Type)
+	}
+	if order.Type == "pending" {
+		types := map[string]uint32{"buy-limit": 2, "sell-limit": 3, "buy-stop": 4, "sell-stop": 5, "buy-stop-limit": 6, "sell-stop-limit": 7}
+		orderType, ok := types[order.PendingType]
+		if !ok || order.Price <= 0 {
+			return fmt.Errorf("invalid pending order")
+		}
+		return validatePendingModify(orderType, order.Price, order.SL, order.TP)
+	}
+	if order.Type != "buy" && order.Type != "sell" {
+		return fmt.Errorf("unsupported order type: %s", order.Type)
+	}
+	return nil
+}
+
 func (d *DirectSession) PlaceOrder(ctx context.Context, order OrderRequest) (*protocol.TradeResult, error) {
+	if err := validatePlaceOrderType(order); err != nil {
+		return nil, err
+	}
 	info, err := d.validateTrade(ctx, order.Symbol, order.Volume, order.SL)
 	if err != nil {
 		return nil, err
@@ -884,6 +984,66 @@ func (d *DirectSession) ModifyPosition(ctx context.Context, ticket int64, sl flo
 	}
 	return nil, fmt.Errorf("position not found: %d", ticket)
 }
+
+// modifyOrderTradeRequest echoes the live pending order and applies only
+// the requested price/SL/TP changes. The daemon previously had no pending
+// modify method, so retargeting an armed limit after its first TP traded
+// (2026-12-17 London Sell Limit 3677.2, TP 3670.2 traded before fill)
+// would have required a risky cancel/replace near entry.
+func modifyOrderTradeRequest(order protocol.Order, price float64, sl float64, tp float64) protocol.TradeRequest {
+	if price == 0 {
+		price = order.PriceOpen
+	}
+	if sl == 0 {
+		sl = order.SL
+	}
+	if tp == 0 {
+		tp = order.TP
+	}
+	return protocol.TradeRequest{
+		Action: 7, Symbol: order.Symbol, Volume: order.VolumeCurrent,
+		Order: order.Ticket, Type: order.Type, Filling: fillingForAction(7),
+		Price: price, SL: sl, TP: tp, Comment: order.Comment,
+	}
+}
+
+func validatePendingModify(orderType uint32, price float64, sl float64, tp float64) error {
+	// MT5 pending types: 2 buy-limit, 3 sell-limit, 4 buy-stop, 5 sell-stop,
+	// 6 buy-stop-limit, 7 sell-stop-limit.
+	buy := orderType == 2 || orderType == 4 || orderType == 6
+	sell := orderType == 3 || orderType == 5 || orderType == 7
+	if !buy && !sell {
+		return fmt.Errorf("unsupported pending order type: %d", orderType)
+	}
+	if sl <= 0 {
+		return fmt.Errorf("pending modify requires a stop loss")
+	}
+	if buy && (sl >= price || (tp > 0 && tp <= price)) {
+		return fmt.Errorf("invalid buy pending SL/TP")
+	}
+	if sell && (sl <= price || (tp > 0 && tp >= price)) {
+		return fmt.Errorf("invalid sell pending SL/TP")
+	}
+	return nil
+}
+
+func (d *DirectSession) ModifyOrder(ctx context.Context, ticket int64, price float64, sl float64, tp float64) (*protocol.TradeResult, error) {
+	if _, err := d.Snapshot(ctx); err != nil {
+		return nil, err
+	}
+	for _, order := range d.orders {
+		if order.Ticket != ticket {
+			continue
+		}
+		req := modifyOrderTradeRequest(order, price, sl, tp)
+		if err := validatePendingModify(order.Type, req.Price, req.SL, req.TP); err != nil {
+			return nil, err
+		}
+		return d.sendTrade(ctx, req, order.Digits)
+	}
+	return nil, fmt.Errorf("order not found: %d", ticket)
+}
+
 func (d *DirectSession) CancelOrder(ctx context.Context, ticket int64) (*protocol.TradeResult, error) {
 	if _, err := d.Snapshot(ctx); err != nil {
 		return nil, err
@@ -901,7 +1061,9 @@ func (d *DirectSession) CancelOrder(ctx context.Context, ticket int64) (*protoco
 // session, exactly like closing a human terminal. Only an explicit
 // logout (Node client) deletes the persisted session.
 func (d *DirectSession) Close() error {
+	d.reconnectMu.Lock()
 	d.closing = true
+	d.reconnectMu.Unlock()
 	d.persistSession()
 	if d.stopHeartbeat != nil {
 		close(d.stopHeartbeat)

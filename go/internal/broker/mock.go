@@ -41,6 +41,9 @@ func (MockSession) ClosePosition(_ context.Context, _ int64, _ float64) (*protoc
 func (MockSession) ModifyPosition(_ context.Context, ticket int64, _ float64, _ float64) (*protocol.TradeResult, error) {
 	return &protocol.TradeResult{Retcode: 10009, Order: ticket, Comment: "mock"}, nil
 }
+func (MockSession) ModifyOrder(_ context.Context, ticket int64, _ float64, _ float64, _ float64) (*protocol.TradeResult, error) {
+	return &protocol.TradeResult{Retcode: 10009, Order: ticket, Comment: "mock"}, nil
+}
 func (MockSession) CancelOrder(_ context.Context, _ int64) (*protocol.TradeResult, error) {
 	return &protocol.TradeResult{Retcode: 10009, Order: 1, Comment: "mock"}, nil
 }

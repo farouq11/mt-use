@@ -1,0 +1,16 @@
+[Unit]
+Description=Openbox window manager for MT5 display
+Requires=mt5-xvfb.service
+After=mt5-xvfb.service
+
+[Service]
+Type=simple
+User=__MT5_WINE_USER__
+Environment=DISPLAY=:99
+Environment=HOME=__MT5_WINE_HOME__
+ExecStart=/usr/bin/openbox
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -6,3 +6,4 @@ export { MtUseError } from './errors.js';
 export { MtUseDaemon, createDaemon } from './daemon.js';
 export { MtUseDaemonClient, createDaemonClient } from './daemon-client.js';
 export * from './constants.js';
+export * from './accounts.js';

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -113,6 +114,13 @@ func (d *Daemon) sessionLoop(ctx context.Context) {
 		d.sessionUp = false
 		d.sessionErr = err.Error()
 		d.mu.Unlock()
+		if errors.Is(err, broker.ErrForcedLogout) {
+			// Cmd15 is terminal. Retrying Start here was a fresh login
+			// after a forced logout; keep socket/health up for diagnosis
+			// but never re-login automatically.
+			d.broadcast("session_dead", map[string]any{"error": err.Error(), "retry": false})
+			return
+		}
 		d.broadcast("session_start_failed", map[string]any{"error": err.Error(), "retry_in_seconds": int(delay.Seconds())})
 		select {
 		case <-ctx.Done():
@@ -132,10 +140,25 @@ func (d *Daemon) sessionReady() (bool, string) {
 }
 
 func (d *Daemon) broadcast(eventType string, payload any) {
+	// Persist lifecycle events to the daemon log. Previously they only
+	// went to subscribed socket clients, so post-mortems saw just
+	// daemon_started and the root session/connection error was lost.
+	// Tick/state traffic is deliberately excluded.
+	switch eventType {
+	case "authenticated", "login_status", "session_up", "session_dead", "session_start_failed", "connection_error", "reconnected", "session_persist_failed":
+		if body, err := json.Marshal(map[string]any{"event": eventType, "time": time.Now().UnixMilli(), "payload": payload}); err == nil {
+			log.Print(string(body))
+		}
+	}
 	d.mu.Lock()
 	if eventType == "session_dead" {
 		d.sessionUp = false
-		d.sessionErr = "forced logout by server (cmd 15); not re-logging in automatically"
+		d.sessionErr = broker.ErrForcedLogout.Error()
+		if payloadMap, ok := payload.(map[string]any); ok {
+			if msg, ok := payloadMap["error"].(string); ok && msg != "" {
+				d.sessionErr = msg
+			}
+		}
 	}
 	if eventType == "authenticated" {
 		if payloadMap, ok := payload.(map[string]any); ok {
@@ -234,6 +257,36 @@ func (d *Daemon) health() map[string]any {
 	}
 }
 
+// parseTimeframeParam accepts a timeframe name ("M1") or the numeric MT5
+// code (1) that the Node client normalizes to. Anything else is an error:
+// silently defaulting to M15 returned wrong-timeframe candles to callers
+// that asked for M1/M5 (found 2026-12-17 via the CLI candles path).
+func parseTimeframeParam(raw any) (string, error) {
+	switch value := raw.(type) {
+	case nil:
+		return "M15", nil
+	case string:
+		if value == "" {
+			return "M15", nil
+		}
+		return value, nil
+	case float64:
+		names := map[float64]string{
+			1: "M1", 2: "M2", 3: "M3", 4: "M4", 5: "M5", 6: "M6",
+			10: "M10", 12: "M12", 15: "M15", 20: "M20", 30: "M30",
+			16385: "H1", 16386: "H2", 16387: "H3", 16388: "H4",
+			16390: "H6", 16392: "H8", 16396: "H12",
+			16408: "D1", 32769: "W1", 49153: "MN1",
+		}
+		if name, ok := names[value]; ok {
+			return name, nil
+		}
+		return "", fmt.Errorf("unknown timeframe code: %v", value)
+	default:
+		return "", fmt.Errorf("unknown timeframe: %v", raw)
+	}
+}
+
 func (d *Daemon) handle(ctx context.Context, c *client, req Request) (any, error) {
 	if req.Method != "health" && req.Method != "subscribe" {
 		if up, sessionErr := d.sessionReady(); !up {
@@ -261,13 +314,13 @@ func (d *Daemon) handle(ctx context.Context, c *client, req Request) (any, error
 		return d.Session.Quote(ctx, symbol)
 	case "candles.get":
 		symbol, _ := req.Params["symbol"].(string)
-		timeframe, _ := req.Params["timeframe"].(string)
+		timeframe, err := parseTimeframeParam(req.Params["timeframe"])
+		if err != nil {
+			return nil, err
+		}
 		countFloat, _ := req.Params["count"].(float64)
 		if symbol == "" {
 			symbol = "XAUUSD"
-		}
-		if timeframe == "" {
-			timeframe = "M15"
 		}
 		count := int(countFloat)
 		if count <= 0 {
@@ -346,6 +399,13 @@ func (d *Daemon) handle(ctx context.Context, c *client, req Request) (any, error
 			return nil, fmt.Errorf("daemon trading requires confirm and allow_trading")
 		}
 		return d.Session.ModifyPosition(ctx, int64(floatParam(req.Params, "ticket")), floatParam(req.Params, "sl"), floatParam(req.Params, "tp"))
+	case "order.modify":
+		confirm, _ := req.Params["confirm"].(bool)
+		allow, _ := req.Params["allow_trading"].(bool)
+		if !confirm || !allow {
+			return nil, fmt.Errorf("daemon trading requires confirm and allow_trading")
+		}
+		return d.Session.ModifyOrder(ctx, int64(floatParam(req.Params, "ticket")), floatParam(req.Params, "price"), floatParam(req.Params, "sl"), floatParam(req.Params, "tp"))
 	case "order.cancel":
 		confirm, _ := req.Params["confirm"].(bool)
 		allow, _ := req.Params["allow_trading"].(bool)

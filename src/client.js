@@ -15,6 +15,7 @@ import {
 } from './constants.js';
 import { MtUseError, safetyError, validationError } from './errors.js';
 import { SafetyState } from './safety.js';
+import { AccountRegistry } from './accounts.js';
 
 const WRITE_METHODS = new Set([
   'login', 'shutdown', 'symbol_select', 'market_book_add', 'market_book_release', 'order_send',
@@ -111,6 +112,33 @@ function fillingFor(symbolInfo) {
 export class MtUseClient {
   constructor(options = {}) {
     this.env = { ...process.env, ...(options.env || {}) };
+    this.accounts = options.accountRegistry || new AccountRegistry({
+      env: this.env,
+      filePath: options.accountsFile || null,
+      vaultResolver: options.vaultResolver || null,
+    });
+    this.accountProfile = options.accountProfile || this.env.MT_USE_ACCOUNT || null;
+    // Selected profile fills routing gaps only; explicit env always wins,
+    // so pre-existing MT5_* setups are unchanged. Native profiles are never
+    // silently routed into the WebTerminal client or given credentials here.
+    if (!options.mock && !boolEnv(this.env, 'MT_USE_MOCK')) {
+      const config = this.accounts.resolveConfig(this.accountProfile);
+      this.accountConfig = config;
+      if (config.profile && config.transport === 'web-terminal') {
+        if (!this.env.MT5_LOGIN && config.login) this.env.MT5_LOGIN = String(config.login);
+        if (!this.env.MT5_SERVER && config.server) this.env.MT5_SERVER = config.server;
+        if (!this.env.MT5_HOST && config.host) this.env.MT5_HOST = config.host;
+        if (!this.env.MT5_ENDPOINT && config.endpoint) this.env.MT5_ENDPOINT = config.endpoint;
+        if (!this.env.MT5_PASSWORD && !this.env.MT5_PASSWORD_FILE) {
+          if (config.credentialRef.type === 'file') this.env.MT5_PASSWORD_FILE = config.credentialRef.ref;
+          if (config.credentialRef.type === 'env' && this.env[config.credentialRef.ref]) {
+            this.env.MT5_PASSWORD = this.env[config.credentialRef.ref];
+          }
+        }
+      }
+    } else {
+      this.accountConfig = null;
+    }
     this.mock = options.mock ?? boolEnv(this.env, 'MT_USE_MOCK');
     this.allowTrading = options.allowTrading ?? boolEnv(this.env, 'MT_USE_ALLOW_TRADING');
     this.allowLive = options.allowLive ?? boolEnv(this.env, 'MT_USE_ALLOW_LIVE');
@@ -139,6 +167,14 @@ export class MtUseClient {
           }));
     this.lastEvent = null;
   }
+
+  accountAdd(profile, options = {}) { return this.accounts.add(profile, options); }
+  accountList() { return this.accounts.list(); }
+  accountSelect(name) { return this.accounts.select(name); }
+  accountShow(name = null) { return this.accounts.show(name); }
+  accountRemove(name, options = {}) { return this.accounts.remove(name, options); }
+  accountResolveConfig(name = null) { return this.accounts.resolveConfig(name); }
+  accountResolveCredential(name = null) { return this.accounts.resolveCredential(name); }
 
   async rpc(method, params = {}) {
     const fn = this.backend[method];

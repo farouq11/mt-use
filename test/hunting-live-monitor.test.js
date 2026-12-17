@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sessionAt, quarterPhaseAt, detectCandidate, detectAuthorizedEarlyExit, detectClearInvalidation, liquidityMap, candidateDedupeKey, positionWatchNeeded, positionKeyOf, orderKeyOf, shouldDiscoverPosition, POSITION_DISCOVERY_INTERVAL_MS, rrAfterSpread, selectTargetLadder, COMPLETE_SETUP_MIN_RR_AFTER_SPREAD, TP_EXTENSION_TARGET_RR } from '../experts/hunting-live-monitor.mjs';
+import { sessionAt, quarterPhaseAt, detectCandidate, detectAuthorizedEarlyExit, detectClearInvalidation, liquidityMap, candidateDedupeKey, positionWatchNeeded, positionKeyOf, orderKeyOf, shouldDiscoverPosition, POSITION_DISCOVERY_INTERVAL_MS, rrAfterSpread, selectTargetLadder, materialTargetPoolFor, COMPLETE_SETUP_MIN_RR_AFTER_SPREAD, TP_EXTENSION_TARGET_RR } from '../experts/hunting-live-monitor.mjs';
 
 function candle(time, open, high, low, close) {
   return { time, open, high, low, close, tick_volume: 100, spread: 0, real_volume: 0 };
@@ -8,7 +8,15 @@ function candle(time, open, high, low, close) {
 
 test('live monitor session windows are Tehran trial windows', () => {
   // 2026-12-15T08:00Z = 11:30 Tehran.
+  // 2026-12-17T07:45Z = 11:15 Tehran: pre-London watch must already be
+  // awake for the Asia sweep/CHoCH/pullback sequence (11:10/11:16/11:21
+  // that day), while market execution remains a main-window action.
+  assert.equal(sessionAt(new Date('2026-12-17T07:45:00Z')).session, 'pre_london');
+  assert.equal(sessionAt(new Date('2026-12-17T07:45:00Z')).execution_window, false);
   assert.equal(sessionAt(new Date('2026-12-15T08:00:00Z')).session, 'london');
+  assert.equal(sessionAt(new Date('2026-12-15T08:00:00Z')).execution_window, true);
+  // 2026-12-17T14:10Z = 17:40 Tehran.
+  assert.equal(sessionAt(new Date('2026-12-17T14:10:00Z')).session, 'pre_new_york');
   // 2026-12-15T14:25Z = 17:55 Tehran.
   assert.equal(sessionAt(new Date('2026-12-15T14:25:00Z')).session, 'new_york');
   assert.equal(sessionAt(new Date('2026-12-19T08:00:00Z')).session, null);
@@ -83,7 +91,11 @@ function preciseSweepCandles({ farLow = 97.9 } = {}) {
 
 test('detects internal high sweep, CHoCH and fresh pullback candidate', () => {
   const m1 = preciseSweepCandles();
-  const candidate = detectCandidate({ m1, m5: m1, m15: m1, quote: { bid: 100.85, ask: 101.05 } });
+  // Material M5/M15 target pool: swing low 97.9, no material pool between
+  // entry and that target (minor M1 lows inside the leg do not veto).
+  const m5 = [candle(1, 100.5, 101, 100.5, 100.8), candle(2, 100.8, 101, 97.9, 98.5), candle(3, 98.5, 100.8, 100.5, 100.6)];
+  const m15 = [candle(1, 101, 104, 97.9, 101)];
+  const candidate = detectCandidate({ m1, m5, m15, quote: { bid: 100.85, ask: 101.05 } });
   assert.ok(candidate);
   assert.equal(candidate.side, 'sell');
   assert.ok(candidate.risk_usd_at_001 <= 5);
@@ -96,13 +108,14 @@ test('detects internal high sweep, CHoCH and fresh pullback candidate', () => {
   assert.equal(candidate.entry_type, 'sell-limit');
   assert.equal(candidate.execution_mode, 'place_limit_at_poi_immediately');
   assert.equal(candidate.signal_required_for_limit, false);
-  assert.ok(liquidityMap({ m1, m5: m1, m15: m1 }).range_m15);
+  assert.ok(liquidityMap({ m1, m5, m15 }).range_m15);
 });
 
 test('complete setup accepts 1R after spread to midline and reports 2R extension target', () => {
   const m1 = preciseSweepCandles({ farLow: 99.8 });
   const m15 = [candle(1797330000, 99.8, 100.2, 99.4, 99.8)]; // midline 99.8
-  const candidate = detectCandidate({ m1, m5: m1, m15, quote: { bid: 101.1, ask: 101.3 } });
+  const m5 = [candle(1, 100.5, 101, 100.5, 100.8), candle(2, 100.8, 101, 97.9, 98.5), candle(3, 98.5, 100.8, 100.5, 100.6)];
+  const candidate = detectCandidate({ m1, m5, m15, quote: { bid: 101.1, ask: 101.3 } });
   assert.ok(candidate);
   assert.equal(candidate.target_type, 'midline');
   assert.ok(candidate.rr < 2);
@@ -133,8 +146,10 @@ test('clear invalidation wakes only on opposing candidate after entry', () => {
   const quote = { bid: 100.85, ask: 101.05 };
   const buy = { ticket: 99, symbol: 'XAUUSDm', type: 0, price_open: 100.4, time: 1797330000 };
   const sell = { ...buy, type: 1 };
-  assert.equal(detectClearInvalidation({ position: buy, m1, m5: m1, m15: m1, quote })?.type, 'clear_invalidation_early_exit');
-  assert.equal(detectClearInvalidation({ position: sell, m1, m5: m1, m15: m1, quote }), null);
+  const m5 = [candle(1, 100.5, 101, 100.5, 100.8), candle(2, 100.8, 101, 97.9, 98.5), candle(3, 98.5, 100.8, 100.5, 100.6)];
+  const m15 = [candle(1, 101, 104, 97.9, 101)];
+  assert.equal(detectClearInvalidation({ position: buy, m1, m5, m15, quote })?.type, 'clear_invalidation_early_exit');
+  assert.equal(detectClearInvalidation({ position: sell, m1, m5, m15, quote }), null);
 });
 
 test('shallow pullback after multi-candle sweep/reclaim wakes a retest limit', () => {
@@ -201,8 +216,10 @@ test('Nasdaq reversal is detected with symbol-scaled distances and volume', () =
   push(25986.5, 26027.5, 25979.51, 26026.5);  // displacement CHoCH
   push(26027, 26037.49, 26009.5, 26028.74);
   push(26028.24, 26029.99, 25998.75, 26007.25); // fresh pullback
+  const m5 = [candle(1, 26050, 26050, 26000, 26040), candle(2, 26040, 26100, 26030, 26080), candle(3, 26080, 26050, 26020, 26040)];
+  const m15 = [candle(1, 26000, 26100, 25900, 26050)];
   const candidate = detectCandidate({
-    m1, m5: m1, m15: m1, symbol: 'USTECm',
+    m1, m5, m15, symbol: 'USTECm',
     quote: { bid: 26007.25, ask: 26008.15 },
   });
   assert.ok(candidate);
@@ -301,6 +318,30 @@ test('NY candle target ladder cannot skip intervening BSL at deep OTE', () => {
   });
   assert.equal(qualified[0].price, 3692.636);
   assert.equal(qualified[0].type, 'midline');
+});
+
+
+test('precise-sweep target ladder cannot skip nearest material BSL', () => {
+  // 2026-12-17 15:46 Tehran regression: precise Buy Limit 3679.853 /
+  // SL 3675.573 (risk 4.28) was emitted with TP 3684.476 at 1.08R even
+  // though material M5 BSL 3683.041 sat ahead at <1R after spread and
+  // price had already traded 3684.769 through that TP at 15:39, before
+  // any fill. The precise model now requires the nearest material
+  // M5/M15/midline target formed before the sweep to give 1R itself.
+  const blocked = selectTargetLadder({
+    side: 'buy', entry: 3679.853, sl: 3675.573, spread: 0.2,
+    requireNearest: true,
+    targetPool: [
+      { price: 3683.041, type: 'next_liquidity' },
+      { price: 3684.476, type: 'next_liquidity' },
+      { price: 3687.175, type: 'next_liquidity' },
+    ],
+  });
+  assert.deepEqual(blocked, []);
+  const m5 = [candle(100, 3680, 3681, 3679, 3680.5), candle(400, 3680.5, 3683.041, 3680, 3680.065), candle(700, 3680, 3681.02, 3677.459, 3677.806)];
+  const pool = materialTargetPoolFor('buy', { m5, m15: [], midline: 3679.005, beforeTime: 1000 });
+  assert.ok(pool.some((t) => t.price === 3683.041));
+  assert.ok(pool.some((t) => t.type === 'midline' && t.price === 3679.005));
 });
 
 import { detectMaterialLiquidityEvents, monitorExpert } from '../experts/hunting-live-monitor.mjs';
@@ -417,6 +458,29 @@ test('shallow buy is invalidated by opposing displacement through higher low', (
   assert.notEqual(candidate?.side, 'buy');
 });
 
+test('shallow retest is suppressed when TP already taken before fill', () => {
+  // Regression 2026-12-17 pre-New York USTECm: shallow Buy Limit
+  // 26709.2 / SL 26689.2 / TP 26730.14 woke after the 17:38 M1 high
+  // 26730.45 had taken the TP and the first pullback to 26693.2 was
+  // already done. The TP-taken guard existed in the precise/armed
+  // models but not in the shallow model.
+  const m1 = nyCandleGoldCandles();
+  const m15 = [candle(1797348000, 3691.831, 3694, 3672.207, 3692.462)];
+  const approaching = detectCandidate({
+    m1, m5: m1, m15, session: 'london',
+    quote: { bid: 3692.462, ask: 3692.662 },
+  });
+  assert.equal(approaching?.model, 'shallow_pullback_continuation_retest');
+  assert.equal(approaching?.suggested_tp, 3694);
+  // Ask beyond the TP but still inside staleTravel of the entry: only
+  // the TP-taken guard can suppress this.
+  const stale = detectCandidate({
+    m1, m5: m1, m15, session: 'london',
+    quote: { bid: 3694.1, ask: 3694.3 },
+  });
+  assert.notEqual(stale?.model, 'shallow_pullback_continuation_retest');
+});
+
 
 test('armed POI limit is suppressed when TP already taken before fill', () => {
   // Regression 2026-12-16 London gold: armed Sell 3655.557 / TP 3653.166
@@ -449,4 +513,49 @@ test('armed POI limit is suppressed when TP already taken before fill', () => {
   });
   // Another cluster may still arm, but never with a TP price already passed.
   assert.ok(!(candidate?.model === 'armed_liquidity_poi_limit' && candidate.suggested_tp >= 3663.0));
+});
+
+test('armed Nasdaq POI is suppressed after displacement already took its TP', () => {
+  // Regression 2026-12-17 London: armed USTECm Buy Limit 26721.07 /
+  // SL 26703.75 / TP 26747.90 woke at Ask 26789.80, after the
+  // 26721.07/26709.76/26707.75 origin cluster had already displaced to
+  // 26798.39. The TP-taken guard existed only in the New York model, so
+  // the armed model re-armed a mitigated origin as a fresh approach.
+  const m1 = [];
+  let t = 1797507000;
+  const push = (o, h, l, c) => m1.push(candle(t += 60, o, h, l, c));
+  for (let i = 0; i < 35; i++) push(26760, 26765, 26755, 26762);
+  push(26755, 26758, 26735, 26740);
+  push(26740, 26747.9, 26721.07, 26736);
+  push(26736, 26740, 26728, 26732);
+  push(26732, 26738, 26709.76, 26730);
+  push(26730, 26735, 26725, 26728);
+  push(26728, 26733, 26707.75, 26715);
+  push(26715, 26760, 26712, 26755);
+  push(26755, 26785, 26750, 26780);
+  for (let i = 0; i < 20; i++) push(26785, 26792, 26780, 26788);
+  const m5 = [
+    candle(t - 1800, 26735, 26740, 26730, 26738),
+    candle(t - 1500, 26738, 26747.9, 26721.07, 26736),
+    candle(t - 1200, 26736, 26742, 26709.76, 26730),
+    candle(t - 900, 26730, 26735, 26707.75, 26715),
+    candle(t - 600, 26715, 26782.75, 26720, 26774),
+    candle(t - 300, 26774, 26786.65, 26746.16, 26774.5),
+    candle(t, 26774.9, 26780, 26773.65, 26778),
+  ];
+  const m15 = [candle(t - 900, 26711.4, 26798.39, 26707.75, 26790.5)];
+  // Same POI still arms while price approaches below the untaken TP.
+  const approaching = detectCandidate({
+    m1, m5, m15, session: 'london', symbol: 'USTECm',
+    quote: { bid: 26739.1, ask: 26740 },
+  });
+  assert.equal(approaching?.model, 'armed_liquidity_poi_limit');
+  assert.equal(approaching?.suggested_entry, 26721.07);
+  assert.equal(approaching?.suggested_tp, 26747.9);
+  // Once Ask is beyond that TP, the origin is stale: no armed candidate.
+  const stale = detectCandidate({
+    m1, m5, m15, session: 'london', symbol: 'USTECm',
+    quote: { bid: 26788.9, ask: 26789.8 },
+  });
+  assert.notEqual(stale?.model, 'armed_liquidity_poi_limit');
 });

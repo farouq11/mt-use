@@ -3,14 +3,16 @@
     "agent-mt-use": "bin/mtuse.js",
     "mt-use": "bin/mtuse.js",
     "mtuse": "bin/mtuse.js",
-    "mtused": "bin/mtused.js"
+    "mtused": "bin/mtused.js",
+    "mtuse-litefinance": "bin/mtuse-litefinance.js"
   },
   "description": "Direct-protocol MetaTrader 5 CLI and Node.js SDK built for AI agents",
   "engines": {
     "node": ">=20"
   },
   "exports": {
-    ".": "./src/index.js"
+    ".": "./src/index.js",
+    "./native": "./src/native/index.js"
   },
   "keywords": [
     "metatrader5",
@@ -25,7 +27,7 @@
   "main": "src/index.js",
   "name": "mt-use",
   "scripts": {
-    "check": "node --check bin/mtuse.js && node --check src/client.js && node --check src/direct.js && node --check src/transport.js && node --check src/protocol.js && node --check src/discovery.js && node --check src/auth.js && node --check src/session-state.js && node --check src/crypto.js && node --check src/mock.js && node --check bin/mtused.js && node --check src/daemon.js && node --check src/daemon-client.js",
+    "check": "node --check bin/mtuse.js && node --check src/client.js && node --check src/direct.js && node --check src/transport.js && node --check src/protocol.js && node --check src/discovery.js && node --check src/auth.js && node --check src/session-state.js && node --check src/crypto.js && node --check src/mock.js && node --check bin/mtused.js && node --check src/daemon.js && node --check src/daemon-client.js && node --check src/native/codec.js && node --check src/native/session.js && node --check src/native/index.js && node --check src/native/litefinance/adapter.js && node --check src/native/litefinance/endpoints.js && node --check bin/mtuse-litefinance.js",
     "demo": "node bin/mtuse.js --mock --json check",
     "test": "node --test",
     "daemon:mock": "node bin/mtused.js --mock"

@@ -52,6 +52,21 @@ test('daemon backend routes calls over the socket with no direct connection', as
   backend.close();
 });
 
+test('daemon backend sends hyphenated pending_type names the Go daemon accepts', async (t) => {
+  const { socketPath, seen } = await fakeDaemon(t);
+  const backend = new DaemonBackend({ env: {}, socketPath });
+  // Regression 2026-12-17 NY: CLI pending buy-limit XAUUSDm 3669.004 was
+  // forwarded as pending_type 'buy_limit' and the Go daemon rejected it
+  // ("invalid pending order") before any network call; no order placed.
+  for (const type of [2, 3, 4, 5, 6, 7]) {
+    await backend.order_send({ request: { action: 5, type, symbol: 'XAUUSDm', volume: 0.01, price: 3669.004, sl: 3667.339, tp: 3675.065, comment: '' } });
+  }
+  const sent = seen.filter((m) => m.method === 'order.place').map((m) => m.params.pending_type);
+  assert.deepEqual(sent, ['buy-limit', 'sell-limit', 'buy-stop', 'sell-stop', 'buy-stop-limit', 'sell-stop-limit']);
+  assert.ok(seen.filter((m) => m.method === 'order.place').every((m) => m.params.type === 'pending'));
+  backend.client.close();
+});
+
 test('client selects the daemon backend when a socket exists', async (t) => {
   const { dir, socketPath } = await fakeDaemon(t);
   assert.equal(discoverDaemonSocket({ MT_USE_RUN_DIR: dir }), socketPath);
@@ -111,4 +126,21 @@ test('permessage-deflate messages inflate back to the original frame', async () 
   transport.consume(Buffer.concat([header, stripped]));
   assert.equal(received.length, 1);
   assert.deepEqual(received[0], original);
+});
+
+test('daemon backend sends timeframe names, not numeric MT5 codes', async (t) => {
+  const { socketPath, seen } = await fakeDaemon(t);
+  const backend = new DaemonBackend({ env: {}, socketPath });
+  // client.rates() normalizes 'M1' to code 1 before the backend; the daemon
+  // RPC expects the name and used to fall back to M15 silently.
+  await backend.copy_rates_from_pos({ symbol: 'XAUUSDm', timeframe: 1, count: 5 });
+  await backend.copy_rates_from_pos({ symbol: 'XAUUSDm', timeframe: 16388, count: 5 });
+  await backend.copy_rates_from_pos({ symbol: 'XAUUSDm', timeframe: 'M3', count: 5 });
+  const sent = seen.filter((m) => m.method === 'candles.get').map((m) => m.params.timeframe);
+  assert.deepEqual(sent, ['M1', 'H4', 'M3']);
+  await assert.rejects(
+    () => backend.copy_rates_from_pos({ symbol: 'XAUUSDm', timeframe: 999, count: 5 }),
+    (error) => error.code === 'VALIDATION_ERROR',
+  );
+  backend.client.close();
 });

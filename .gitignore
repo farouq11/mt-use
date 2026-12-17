@@ -13,3 +13,9 @@ bin/mtused-go
 *-login
 .session-*.json
 .device-id-*
+mt5-wine-terminal/MT5/
+mt5-wine-terminal/prefix/
+mt5-wine-terminal/wine-*/
+mt5-wine-terminal/downloads/
+mt5-wine-terminal/.vncpasswd
+mt5-wine-terminal/.vnc-password

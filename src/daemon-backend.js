@@ -4,6 +4,7 @@ import path from 'node:path';
 import { MtUseDaemonClient } from './daemon-client.js';
 import { runDir } from './session-state.js';
 import { unsupportedError, validationError } from './errors.js';
+import { timeframeName } from './constants.js';
 
 // Backend that routes every call through the long-lived daemon instead
 // of opening a fresh WSS connection per process. A one-shot CLI run on
@@ -34,9 +35,13 @@ export function discoverDaemonSocket(env = process.env) {
   return null;
 }
 
+// Hyphenated: the Go daemon's validatePlaceOrderType keys are
+// 'buy-limit' etc. Underscored names were rejected as
+// "invalid pending order" before any network call (2026-12-17 NY:
+// gold Buy Limit 3669.004 via CLI failed twice, no order placed).
 const PENDING_TYPES = {
-  2: 'buy_limit', 3: 'sell_limit', 4: 'buy_stop', 5: 'sell_stop',
-  6: 'buy_stop_limit', 7: 'sell_stop_limit',
+  2: 'buy-limit', 3: 'sell-limit', 4: 'buy-stop', 5: 'sell-stop',
+  6: 'buy-stop-limit', 7: 'sell-stop-limit',
 };
 
 export class DaemonBackend {
@@ -125,7 +130,10 @@ export class DaemonBackend {
   async copy_rates_from_pos(params = {}) {
     return this.client.request('candles.get', {
       symbol: params.symbol || 'XAUUSD',
-      timeframe: params.timeframe || 'M15',
+      // client.rates() normalizes to the numeric MT5 code; the daemon RPC
+      // expects the name. Passing the number through made the Go daemon
+      // silently fall back to M15 for every CLI candles request.
+      timeframe: timeframeName(params.timeframe ?? 'M15'),
       count: params.count || 100,
     });
   }

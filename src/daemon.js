@@ -94,6 +94,9 @@ export class MtUseDaemon {
       } catch (error) {
         this.sessionUp = false;
         this.lastError = error.message;
+        const dead = error.code === 'SESSION_DEAD' || this.client?.backend?.sessionDead;
+        console.log(JSON.stringify({ event: dead ? 'session_dead' : 'session_start_failed', time: Date.now(), payload: { error: error.message, retry: !dead } }));
+        if (dead) return; // Cmd15 is terminal: never re-login automatically.
         await new Promise((resolve) => setTimeout(resolve, delay));
         delay = Math.min(delay * 2, 60_000);
       }

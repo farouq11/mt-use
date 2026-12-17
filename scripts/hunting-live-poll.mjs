@@ -83,6 +83,8 @@ const quarter = quarterPhaseAt(now);
 const state = loadState();
 state.last_poll_at = now.toISOString();
 state.last_session = sess.session;
+state.last_phase = sess.phase || null;
+state.last_execution_window = sess.execution_window ?? null;
 state.last_tehran = `${sess.date} ${sess.time}`;
 
 // Outside the session windows, stay silent unless a position/order is open:
@@ -139,7 +141,7 @@ try {
   if (shouldWake) state.last_daemon_wake_ms = Date.now();
   saveState(state);
   out(shouldWake ? 'wake' : 'silent', 'daemon_unavailable', {
-    session: sessionName, tehran: state.last_tehran, quarter_phase: quarter, failures: state.daemon_failures,
+    session: sessionName, phase: sess.phase || null, execution_window: sess.execution_window ?? null, tehran: state.last_tehran, quarter_phase: quarter, failures: state.daemon_failures,
     error: String(error?.message || error).slice(0, 300),
   });
   process.exit(0);
@@ -259,7 +261,7 @@ state.candle_counts = { m1: m1.length, m5: m5.length, m15: m15.length, nasdaq_m1
 saveState(state);
 
 const payload = {
-  session: sessionName, tehran: state.last_tehran, quarter_phase: quarter,
+  session: sessionName, phase: sess.phase || null, execution_window: sess.execution_window ?? null, tehran: state.last_tehran, quarter_phase: quarter,
   account: { login: account.login, server: account.server, trade_mode: account.trade_mode, balance },
   quote: state.quote, quotes: state.quotes, positions, orders, liquidity: map, liquidity_ustecm: nasdaqMap,
   candidate: positionWatch ? null : candidate, candidates: positionWatch ? [] : candidates, early_exit: earlyExit,

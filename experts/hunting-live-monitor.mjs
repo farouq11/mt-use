@@ -10,8 +10,17 @@ export const monitorExpert = {
   symbol: 'XAUUSDm',
   pollSeconds: 10,
   sessionsTehran: [
-    { name: 'london', start: '11:30', end: '16:00' },
-    { name: 'new_york', start: '17:55', end: '21:40' },
+    // Pre-session watch starts with the pre-session map, not at the open:
+    // on 2026-12-17 the Asia BSL sweep (11:10 Tehran), displacement CHoCH
+    // (11:16) and first pullback (11:21) all completed before London
+    // 11:30, so a watcher starting at the open only saw the displacement
+    // leg to the Asia midline. Pre-session wakes may arm a complete
+    // three-POI/precise-sweep limit in advance; market entries remain
+    // restricted to the main session windows.
+    { name: 'pre_london', start: '10:45', end: '11:30', phase: 'pre_session', executionWindow: false },
+    { name: 'london', start: '11:30', end: '16:00', phase: 'session', executionWindow: true },
+    { name: 'pre_new_york', start: '17:25', end: '17:55', phase: 'pre_session', executionWindow: false },
+    { name: 'new_york', start: '17:55', end: '21:40', phase: 'session', executionWindow: true },
   ],
 };
 
@@ -115,6 +124,21 @@ export function selectTargetLadder({ side, entry, sl, spread = 0.2, targetPool =
     rrAfterSpread({ side, entry, sl, tp: t.price, spread }) >= COMPLETE_SETUP_MIN_RR_AFTER_SPREAD);
 }
 
+// Material target pool: M5/M15 swing liquidity formed before the sweep,
+// plus midline/range extreme. Minor M1 swings inside the approach leg
+// must not veto a valid POI, but the nearest material pool ahead of
+// entry is the first TP (target-ladder guard above).
+export function materialTargetPoolFor(side, { m5 = [], m15 = [], midline = null, beforeTime = null } = {}) {
+  const buy = side === 'buy';
+  const before = (l) => beforeTime == null || Number(l.time) < beforeTime;
+  return (buy ? swings(m5, 1).highs : swings(m5, 1).lows).filter(before)
+    .concat((buy ? swings(m15, 1).highs : swings(m15, 1).lows).filter(before))
+    .map((l) => ({ price: l.price, type: 'next_liquidity' }))
+    .concat(midline == null ? [] : [{ price: midline, type: 'midline' }])
+    .concat(m15.length ? [{ price: buy ? Math.max(...m15.slice(-16).map((c) => c.high))
+                                        : Math.min(...m15.slice(-16).map((c) => c.low)), type: 'next_liquidity' }] : []);
+}
+
 function targetPoolFor(side, { highs = [], lows = [], m5 = [], m15 = [], midline = null } = {}) {
   const buy = side === 'buy';
   const m5Swings = swings(m5, 1);
@@ -149,7 +173,7 @@ export function sessionAt(date = new Date()) {
   for (const s of monitorExpert.sessionsTehran) {
     const [sh, sm] = s.start.split(':').map(Number);
     const [eh, em] = s.end.split(':').map(Number);
-    if (p.minutes >= sh * 60 + sm && p.minutes < eh * 60 + em) return { ...p, session: s.name, reason: 'in_session' };
+    if (p.minutes >= sh * 60 + sm && p.minutes < eh * 60 + em) return { ...p, session: s.name, phase: s.phase || 'session', execution_window: s.executionWindow !== false, reason: s.phase === 'pre_session' ? 'in_pre_session_watch' : 'in_session' };
   }
   return { ...p, session: null, reason: 'outside_session_windows' };
 }
@@ -298,9 +322,13 @@ export function detectCandidate({ m1 = [], m5 = [], m15 = [], quote = {}, symbol
     const risk = sl - entry;
     const sized = sizedVolume(cfg, risk);
     if (risk <= cfg.minRiskDistance || !sized) continue;
+    // Nearest material target must itself give 1R (2026-12-17 London
+    // defect: precise Buy 3679.853/SL 3675.573 was paired with TP
+    // 3684.476 at 1.08R, skipping material M5 BSL 3683.041 at <1R,
+    // after price had already traded 3684.769 through that TP).
     const targets = selectTargetLadder({
-      side: 'sell', entry, sl, spread,
-      targetPool: targetPoolFor('sell', { highs, lows, m5, m15, midline }),
+      side: 'sell', entry, sl, spread, requireNearest: true,
+      targetPool: materialTargetPoolFor('sell', { m5, m15, midline, beforeTime: sweep.time }),
     });
     if (!targets.length) continue;
     const tp = round(targets[0].price);
@@ -360,8 +388,8 @@ export function detectCandidate({ m1 = [], m5 = [], m15 = [], quote = {}, symbol
     const sized = sizedVolume(cfg, risk);
     if (risk <= cfg.minRiskDistance || !sized) continue;
     const targets = selectTargetLadder({
-      side: 'buy', entry, sl, spread,
-      targetPool: targetPoolFor('buy', { highs, lows, m5, m15, midline }),
+      side: 'buy', entry, sl, spread, requireNearest: true,
+      targetPool: materialTargetPoolFor('buy', { m5, m15, midline, beforeTime: sweep.time }),
     });
     if (!targets.length) continue;
     const tp = round(targets[0].price);
@@ -579,6 +607,12 @@ export function detectCandidate({ m1 = [], m5 = [], m15 = [], quote = {}, symbol
       const tp = round(targets[0].price);
       const currentDistance = buy ? ask - entry : entry - price;
       if (currentDistance > cfg.staleTravel) continue;
+      // TP already traded before the retest limit can fill = stale POI
+      // (2026-12-17 pre-New York USTECm: Buy 26709.2/SL 26689.2/
+      // TP 26730.14 woke after the 17:38 M1 high 26730.45 had taken the
+      // TP and the first pullback to 26693.2 was already done). Same
+      // guard as the precise/armed models; the shallow model lacked it.
+      if (buy ? ask >= tp : price <= tp) continue;
       const extension = targets.find((t) => (buy ? t.price > tp : t.price < tp) &&
         rrAfterSpread({ side, entry, sl, tp: t.price, spread }) >= TP_EXTENSION_TARGET_RR);
       candidates.push({
@@ -619,7 +653,7 @@ export function detectCandidate({ m1 = [], m5 = [], m15 = [], quote = {}, symbol
   // displacement direction, wake early to place the limit at the POI
   // edge with SL beyond the whole cluster; the agent still verifies
   // cycle/session context and cancels on acceptance through the cluster.
-  if (session === 'london' || session === 'new_york') {
+  if (['pre_london', 'london', 'pre_new_york', 'new_york'].includes(session)) {
     const lastM15 = m15[m15.length - 1];
     const m15Bearish = lastM15 && (lastM15.close < lastM15.open || (midline != null && price < midline));
     const m15Bullish = lastM15 && (lastM15.close > lastM15.open || (midline != null && ask > midline));
@@ -661,6 +695,13 @@ export function detectCandidate({ m1 = [], m5 = [], m15 = [], quote = {}, symbol
         });
         if (!targets.length) continue;
         const tp = round(targets[0].price);
+        // TP already traded before the limit can fill = stale/mitigated POI,
+        // not a fresh approach (2026-12-17 London USTECm: armed Buy
+        // 26721.07/SL 26703.75/TP 26747.90 woke while Ask was 26789.80,
+        // after the origin cluster had already displaced to 26798.39).
+        // The same guard existed only in the New York model; the armed
+        // model must not re-arm an origin whose first target is gone.
+        if (buy ? ask >= tp : price <= tp) continue;
         const extension = targets.find((t) => (buy ? t.price > tp : t.price < tp) &&
           rrAfterSpread({ side, entry, sl, tp: t.price, spread }) >= TP_EXTENSION_TARGET_RR);
         candidates.push({

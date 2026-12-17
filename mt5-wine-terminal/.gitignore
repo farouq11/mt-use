@@ -1,0 +1,14 @@
+# Private runtime material: never commit terminal/account/display state.
+MT5/
+prefix/
+wine-*/
+downloads/
+*.exe
+*.dll
+*.dat
+*.log
+*.png
+*.jpg
+*.jpeg
+.vncpasswd
+.vnc-password

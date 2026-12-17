@@ -1,0 +1,14 @@
+[Unit]
+Description=Localhost noVNC for MT5 display
+Requires=mt5-x11vnc.service
+After=mt5-x11vnc.service
+
+[Service]
+Type=simple
+User=__MT5_WINE_USER__
+ExecStart=/usr/bin/websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5900
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

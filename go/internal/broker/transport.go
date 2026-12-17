@@ -10,10 +10,10 @@ import (
 	"encoding/base64"
 	"net/http"
 
-	utls "github.com/refraction-networking/utls"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	utls "github.com/refraction-networking/utls"
 	"io"
 	"net"
 	"net/url"
@@ -134,8 +134,8 @@ func proxyURL(host string) (*url.URL, error) {
 		return nil, nil
 	}
 	parsed, err := url.Parse(raw)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return nil, errors.New("only HTTP CONNECT proxies are supported")
+	if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https" && parsed.Scheme != "socks5" && parsed.Scheme != "socks5h") {
+		return nil, errors.New("only HTTP CONNECT and SOCKS5 proxies are supported")
 	}
 	return parsed, nil
 }
@@ -584,6 +584,7 @@ type mt5Session struct {
 	onClose   func(error)
 	mu        sync.Mutex
 	closed    bool
+	termErr   error
 	waiters   map[uint16][]chan sessionResult
 	queue     []*protocol.Frame
 	requestMu sync.Mutex
@@ -647,12 +648,18 @@ type sessionResult struct {
 }
 
 func (s *mt5Session) fail(err error) {
+	if err == nil {
+		err = errors.New("WSS connection is closed")
+	}
 	s.mu.Lock()
 	if s.closed {
+		// Preserve the first/root error: a later local close must not
+		// overwrite Cmd15 or the transport error that killed the session.
 		s.mu.Unlock()
 		return
 	}
 	s.closed = true
+	s.termErr = err
 	waiters := s.waiters
 	s.waiters = map[uint16][]chan sessionResult{}
 	s.mu.Unlock()
@@ -668,9 +675,12 @@ func (s *mt5Session) fail(err error) {
 
 func (s *mt5Session) send(cmd uint16, payload []byte) error {
 	s.mu.Lock()
-	closed := s.closed
+	closed, termErr := s.closed, s.termErr
 	s.mu.Unlock()
 	if closed {
+		if termErr != nil {
+			return termErr
+		}
 		return errors.New("WSS connection is closed")
 	}
 	if s.transport == nil {
@@ -748,9 +758,14 @@ func (s *mt5Session) request(ctx context.Context, cmd uint16, payload []byte, ti
 	return s.requestNow(ctx, cmd, payload, timeout)
 }
 
-func (s *mt5Session) close() {
+func (s *mt5Session) close() { s.closeWithError(errors.New("WSS connection is closed")) }
+
+func (s *mt5Session) closeWithError(err error) {
+	// Record the terminal/root error before closing the socket so any
+	// bootstrap request waiting on a frame returns it verbatim instead
+	// of a generic local-close error.
+	s.fail(err)
 	if s.transport != nil {
 		s.transport.close()
 	}
-	s.fail(errors.New("WSS connection is closed"))
 }

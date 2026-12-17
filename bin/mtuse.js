@@ -1,16 +1,17 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
-import { createClient } from '../src/index.js';
+import { createAccountRegistry, createClient } from '../src/index.js';
 
 const BOOLEAN_FLAGS = new Set([
   'json', 'mock', 'yes', 'allow-trading', 'allow-live', 'no-sl', 'check-only',
-  'remove', 'total', 'help',
+  'remove', 'total', 'help', 'select', 'delete-credential', 'delete-session', 'endpoint-verified',
 ]);
 const VALUE_FLAGS = new Set([
   'login', 'server', 'host', 'endpoint', 'timeout', 'group', 'symbol', 'ticket', 'position',
   'from', 'to', 'start-pos', 'flags', 'sl', 'tp', 'deviation', 'magic', 'comment',
   'idempotency-key', 'expiration', 'stoplimit', 'volume', 'price', 'request-json',
-  'request-file', 'params-json', 'params-file', 'filling',
+  'request-file', 'params-json', 'params-file', 'filling', 'name', 'broker', 'company',
+  'transport', 'native-login-protocol', 'credential-file', 'credential-vault-ref', 'credential-env', 'account', 'accounts-file',
 ]);
 
 function parseArgs(argv) {
@@ -84,6 +85,18 @@ protocol directly to a verified broker endpoint.
 Usage:
   mtuse [--mock] [--json] <command> [args] [--flags]
 
+Accounts (profiles hold routing + credential references only, never passwords):
+  account add --name NAME --broker COMPANY --server SERVER --login N \
+      [--transport web-terminal|native] [--native-login-protocol auto|legacy|fb80] \
+      [--host HOST|--endpoint URL] \
+      [--credential-file /private/path|--credential-vault-ref ID|--credential-env MT5_PASSWORD] \
+      [--endpoint-verified] [--select]
+  account list
+  account show [NAME]
+  account select NAME
+  account remove NAME --yes [--delete-credential] [--delete-session]
+  # other commands use the selected profile, or --account NAME; MT5_* env wins
+
 Connection:
   check | status
   discover [--server S --host HOST|--endpoint wss://HOST/terminal]
@@ -91,7 +104,7 @@ Connection:
   login --yes [--login N --server S --host HOST]  # password only via MT5_PASSWORD env
   shutdown [--yes]  # close terminal only; session stays resumable
   logout --yes      # broker logout; forgets the persisted session
-  version | last-error | account | terminal
+  version | last-error | account (bare: account info) | terminal
 
 Market data:
   symbols [--group "*USD*"] [--total]
@@ -141,6 +154,48 @@ Examples:
   mtuse --mock --json quote XAUUSD
   MT5_SERVER=Broker-Demo MT5_HOST=host.example.com mtuse --json discover
 `;
+
+function runAccountCommand(args, flags) {
+  const registry = createAccountRegistry({
+    env: process.env,
+    filePath: flags['accounts-file'] || null,
+  });
+  const action = args[0];
+  switch (action) {
+    case 'add': {
+      const credentialRef = flags['credential-file']
+        ? { type: 'file', ref: flags['credential-file'] }
+        : flags['credential-vault-ref']
+          ? { type: 'vault', ref: flags['credential-vault-ref'] }
+          : flags['credential-env']
+            ? { type: 'env', ref: flags['credential-env'] }
+            : { type: 'none', ref: null };
+      return registry.add({
+        name: flags.name || args[1],
+        broker: flags.broker || flags.company,
+        server: flags.server,
+        login: flags.login ? Number(flags.login) : undefined,
+        transport: flags.transport || 'web-terminal',
+        nativeLoginProtocol: flags['native-login-protocol'] || 'auto',
+        host: flags.host,
+        endpoint: flags.endpoint,
+        credentialRef,
+        endpointVerified: Boolean(flags['endpoint-verified']),
+      }, { select: Boolean(flags.select) });
+    }
+    case 'list': return registry.list();
+    case 'show': return registry.show(args[1] || flags.name || null);
+    case 'select': return registry.select(args[1] || flags.name);
+    case 'remove':
+      return registry.remove(args[1] || flags.name, {
+        confirm: Boolean(flags.yes),
+        deleteCredential: Boolean(flags['delete-credential']),
+        deleteSession: Boolean(flags['delete-session']),
+      });
+    default:
+      throw Object.assign(new Error('Usage: mtuse account add|list|select|remove|show'), { exitCode: 2 });
+  }
+}
 
 async function run(command, args, flags, client) {
   const opts = tradeOptions(flags);
@@ -274,8 +329,29 @@ async function main() {
   }
   const { positional, flags } = parsed;
   const command = positional[0];
-  const client = createClient({ mock: Boolean(flags.mock) });
+  if (command === 'account' && ['add', 'list', 'select', 'remove', 'show'].includes(positional[1])) {
+    try {
+      const result = runAccountCommand(positional.slice(1), flags);
+      console.log(JSON.stringify(flags.json ? { ok: true, result } : result, null, 2));
+    } catch (error) {
+      const payload = { ok: false, error: { message: error.message, code: error.code || 'ERROR', details: error.details } };
+      if (flags.json) console.log(JSON.stringify(payload, null, 2));
+      else console.error(`Error [${payload.error.code}]: ${error.message}`);
+      process.exitCode = error.exitCode || 4;
+    }
+    return;
+  }
+  const client = createClient({
+    mock: Boolean(flags.mock),
+    accountProfile: flags.account || null,
+    accountsFile: flags['accounts-file'] || null,
+  });
   try {
+    if (!flags.mock && client.accountConfig?.profile && client.accountConfig.transport === 'native') {
+      throw Object.assign(new Error(
+        'Selected account profile uses native transport, which is isolated and not wired into the WebTerminal CLI; credential use remains gated by endpointVerified + explicit allowCredentialUse.',
+      ), { code: 'UNSUPPORTED', exitCode: 4 });
+    }
     const result = await run(command, positional.slice(1), flags, client);
     if (result?.help && !flags.json) {
       process.stdout.write(result.help);

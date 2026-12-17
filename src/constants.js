@@ -68,3 +68,14 @@ export function timeframeValue(value = 'M15') {
   if (!(key in TIMEFRAMES)) throw validationError(`Unknown timeframe: ${value}`, { timeframe: value });
   return TIMEFRAMES[key];
 }
+
+export function timeframeName(value = 'M15') {
+  if (typeof value === 'number') {
+    const name = Object.keys(TIMEFRAMES).find((key) => TIMEFRAMES[key] === value);
+    if (!name) throw validationError(`Unknown timeframe: ${value}`, { timeframe: value });
+    return name;
+  }
+  const key = String(value).toUpperCase();
+  if (!(key in TIMEFRAMES)) throw validationError(`Unknown timeframe: ${value}`, { timeframe: value });
+  return key;
+}

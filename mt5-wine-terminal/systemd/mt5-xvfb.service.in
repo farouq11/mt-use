@@ -1,0 +1,13 @@
+[Unit]
+Description=Persistent Xvfb display for MT5
+After=network.target
+
+[Service]
+Type=simple
+User=__MT5_WINE_USER__
+ExecStart=/usr/bin/Xvfb :99 -screen 0 1600x900x24 -nolisten tcp
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

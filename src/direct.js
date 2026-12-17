@@ -110,10 +110,11 @@ export class DirectBackend {
 
   dispatch(frame) {
     if (frame.cmd === CMD.LOGIN_STATUS) {
-      // Cmd 15: server forced-logout / session-expiry push. The
-      // session is dead server-side; stop the heartbeat and do NOT
-      // auto-reconnect or re-login — hammering a fresh login after a
-      // forced logout is the churn prop analytics punish.
+      // Cmd 15 login-status push: state 0 is the healthy notification
+      // sent during successful login (verified live on Exness demo);
+      // only a nonzero state is forced logout/session expiry.
+      const state = frame.payload?.length >= 4 ? frame.payload.readUInt32LE(0) : null;
+      if (state === 0) return;
       this.sessionDead = true;
       this.loggedIn = false;
       this.lastError = { code: 'SESSION_DEAD', message: 'server forced logout (cmd 15); not re-logging in automatically' };
@@ -215,6 +216,7 @@ export class DirectBackend {
   }
 
   async login(params = {}) {
+    if (this.sessionDead) throw new MtUseError(this.lastError?.message || 'server forced logout (cmd 15); not re-logging in automatically', { code: 'SESSION_DEAD', exitCode: 3 });
     await this.initialize(params);
     const login = this.auth.configuredLogin(params);
     if (!login) throw validationError('MT5_LOGIN is required for direct login.');
@@ -226,6 +228,7 @@ export class DirectBackend {
   }
 
   async ensureLoggedIn(params = {}) {
+    if (this.sessionDead) throw new MtUseError(this.lastError?.message || 'server forced logout (cmd 15); not re-logging in automatically', { code: 'SESSION_DEAD', exitCode: 3 });
     if (this.loggedIn && this.session?.isOpen) return;
     await this.initialize(params);
     const login = this.auth.configuredLogin(params) || this.auth.loginId;
@@ -237,6 +240,7 @@ export class DirectBackend {
   }
 
   async reconnect() {
+    if (this.sessionDead) throw new MtUseError(this.lastError?.message || 'server forced logout (cmd 15); not re-logging in automatically', { code: 'SESSION_DEAD', exitCode: 3 });
     if (this.reconnecting) return this.reconnecting;
     this.reconnecting = (async () => {
       const endpoint = this.endpoint;

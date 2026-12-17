@@ -38,6 +38,8 @@ Verified broker MT5 endpoint
 
 جزئیات و موارد پشتیبانی‌نشده در [docs/CAPABILITIES.md](docs/CAPABILITIES.md) آمده است. Market Book، محاسبه Margin/Profit، `order_check` سمت سرور، تیک تاریخی و Close-By واقعی در پروتکل مستقیم فعلی جعل نمی‌شوند و خطای ساخت‌یافته `UNSUPPORTED` می‌دهند؛ Mock برای تست آفلاین آن‌ها را شبیه‌سازی می‌کند.
 
+برای رابط گرافیکی رسمی، ماژول اختیاری و جدا [mt5-wine-terminal](mt5-wine-terminal/README.md) ترمینال Windows MT5 را با Wine، Xvfb دائمی، Openbox و VNC/noVNC فقط روی localhost اجرا می‌کند. این ماژول بخشی از مسیر پروتکل مستقیم نیست و هیچ credential یا داده حسابی در repo نگه نمی‌دارد.
+
 ## شروع سریع با Mock
 
 نیازمندی: Node.js 20+
@@ -74,6 +76,36 @@ node bin/mtuse.js --json positions
 
 ```bash
 export MT5_ENDPOINT='wss://terminal.example.com/terminal'
+```
+
+## مدیریت حساب (Add Account)
+
+پروفایل حساب فقط routing و ارجاع credential نگه می‌دارد؛ رمز خام هرگز در registry، آرگومان CLI، لاگ یا خروجی JSON ذخیره/نمایش نمی‌شود. registry خصوصی `0600` و atomic است (`MT_USE_ACCOUNTS_FILE` یا `run/accounts.json`).
+
+```bash
+mtuse account add --name exness-demo --broker Exness --server Exness-MT5Trial16 \
+  --login 12345678 --transport web-terminal --host mt5trial16.exwebterm.com \
+  --credential-file ~/.mt-use/.exness-demo-cred --select
+mtuse account add --name litefinance-cent --broker LiteFinance \
+  --server LiteFinance-MT5-Live --login 12345678 --transport native \
+  --endpoint tcp://18.198.252.47:1965 --native-login-protocol fb80 \
+  --credential-vault-ref <vault-item-id>
+mtuse account list
+mtuse account show litefinance-cent
+mtuse account select exness-demo
+mtuse account remove litefinance-cent --yes
+# حذف credential/session فقط با گزینه جدا و صریح:
+mtuse account remove litefinance-cent --yes --delete-credential --delete-session
+```
+
+credential reference می‌تواند فایل خصوصی `0600`، ارجاع opaque به Secure Vault، یا نام متغیر محیطی runtime باشد. فرمان‌های دیگر از پروفایل انتخاب‌شده یا `--account NAME` استفاده می‌کنند؛ متغیرهای موجود `MT5_LOGIN/MT5_SERVER/MT5_HOST/MT5_ENDPOINT` همچنان اولویت دارند و رفتار پیش‌فرض بدون پروفایل عوض نشده است. پروفایل Native می‌تواند `nativeLoginProtocol=auto|legacy|fb80` داشته باشد (CLI: `--native-login-protocol`) و به‌صورت خودکار وارد مسیر WebTerminal نمی‌شود و استفاده از credential آن همچنان پشت `endpointVerified` و مجوز صریح هر لاگین (`allowCredentialUse`) می‌ماند.
+
+SDK:
+
+```js
+client.accountAdd({ name, broker, server, login, transport, host, credentialRef }, { select: true });
+client.accountList(); client.accountShow(name); client.accountSelect(name);
+client.accountRemove(name, { confirm: true });
 ```
 
 ## فرمان‌های اصلی

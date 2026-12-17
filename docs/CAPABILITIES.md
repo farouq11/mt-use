@@ -4,6 +4,7 @@
 
 | Method / feature | Direct WSS | Mock | CLI / SDK |
 |---|---:|---:|---|
+| account profiles (Add Account) | Yes, registry only | Yes | `account add/list/select/remove/show`, SDK `accountAdd/...` |
 | initialize / discovery + hello | Yes | Yes | `discover`, `initialize` |
 | login / logout / shutdown | Yes | Yes | `login --yes`, `logout --yes` |
 | ping / heartbeat / reconnect | Yes | n/a | SDK backend |
@@ -39,3 +40,8 @@
 - Commission, swap, and fee offsets were not reliably decoded in the observed records and are not exposed as authoritative values.
 - Magic number is not present in the observed trade payload; comments and idempotency keys carry intent identity locally.
 - Account creation, deposits/withdrawals, password changes, chart objects, Strategy Tester, Expert Advisors, indicators, and GUI settings are outside this protocol client.
+
+## Account profiles and native login status
+
+- Account profiles store broker/company, server, login, transport (`web-terminal` or `native`), native login protocol (`auto`, `legacy`, or `fb80`), optional host/endpoint and a credential reference (private 0600 file, Secure Vault opaque reference, or runtime env name). Raw passwords are rejected and never stored or printed. The registry is 0600/atomic; removal needs explicit confirm and credential/session deletion needs separate explicit flags. Existing `MT5_*` env configuration wins over profiles.
+- Native LiteFinance profiles can be defined, but native credential use remains gated by `endpointVerified` plus per-login `allowCredentialUse`. Modern build-6230 servers reject the legacy native hello/auth with status 1035 and require the FB80 login protocol; mt-use now stops before sending any credential-derived auth frame (`MODERN_LOGIN_REQUIRED`) instead of falling through to the doomed legacy login. FB80 now has a modular fail-closed seam, explicit account-profile selection, fixture validator and retry classification, but the wire codec itself is not implemented until byte-exact hello/challenge/auth-proof/config-stream fixtures are available; explicit FB80 stops before opening/sending guessed bytes and never falls back to legacy.
