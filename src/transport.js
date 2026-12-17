@@ -1,9 +1,67 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
 import tls from 'node:tls';
+import zlib from 'node:zlib';
 import { AesCipher, INITIAL_KEY, decodeFrame, encodeFrame } from './crypto.js';
 import { CMD } from './protocol.js';
 import { MtUseError, timeoutError } from './errors.js';
+
+// The broker edge and prop-firm analytics fingerprint the HTTP layer of
+// the WSS upgrade. A bot-looking User-Agent ("mt-use/0.2 direct-protocol")
+// marked every connection as automation even when the protocol login
+// resumed the same device. Present exactly what Chrome on Windows sends
+// for a WebSocket upgrade — same header set, same order (captured
+// Chromium handshake): note Chrome sends NO Referer, Accept-Language,
+// Sec-CH-UA or Sec-Fetch on a WS upgrade; those belong to the discovery
+// page GET. The identity is stable across restarts (it is part of the
+// device identity) and MT_USE_USER_AGENT overrides the UA string.
+export const DEFAULT_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+export function userAgent(env = process.env) {
+  return String(env.MT_USE_USER_AGENT || '').trim() || DEFAULT_USER_AGENT;
+}
+
+// Browser navigation headers for the discovery page GET — the one
+// request where Chrome does send client hints and Sec-Fetch headers.
+// The Sec-CH-UA major is derived from the UA so the two never disagree.
+export function browserPageHeaders(env = process.env) {
+  const ua = userAgent(env);
+  const major = ua.match(/Chrome\/(\d+)/)?.[1] || '131';
+  return {
+    'user-agent': ua,
+    accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
+    'accept-language': 'en-US,en;q=0.9',
+    'sec-ch-ua': `"Google Chrome";v="${major}", "Chromium";v="${major}", "Not_A Brand";v="24"`,
+    'sec-ch-ua-mobile': '?0',
+    'sec-ch-ua-platform': '"Windows"',
+    'sec-fetch-dest': 'document',
+    'sec-fetch-mode': 'navigate',
+    'sec-fetch-site': 'none',
+    'sec-fetch-user': '?1',
+    'upgrade-insecure-requests': '1',
+  };
+}
+
+export function upgradeRequestLines(endpoint, key, cookie, env = process.env) {
+  const { host, port, path } = endpoint;
+  const hostHeader = port === 443 ? host : `${host}:${port}`;
+  const lines = [
+    `GET ${path || '/terminal'} HTTP/1.1`,
+    `Host: ${hostHeader}`,
+    'Connection: Upgrade',
+    'Pragma: no-cache',
+    'Cache-Control: no-cache',
+    `User-Agent: ${userAgent(env)}`,
+    'Upgrade: websocket',
+    `Origin: https://${hostHeader}`,
+    'Sec-WebSocket-Version: 13',
+    'Accept-Encoding: gzip, deflate, br, zstd',
+    `Sec-WebSocket-Key: ${key}`,
+    'Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits',
+  ];
+  if (cookie) lines.push(`Cookie: ${cookie}`);
+  return lines;
+}
 
 function encodeWsFrame(opcode, payload = Buffer.alloc(0)) {
   const mask = crypto.randomBytes(4);
@@ -39,16 +97,88 @@ export function proxyForHost(env = process.env, host = '') {
   try { url = new URL(raw); } catch {
     throw new MtUseError('Proxy environment variable is not a valid URL.', { code: 'CONFIGURATION_ERROR', exitCode: 2 });
   }
-  if (!['http:', 'https:'].includes(url.protocol) || !url.hostname) {
-    throw new MtUseError('Only HTTP CONNECT proxies are supported for direct WSS.', { code: 'CONFIGURATION_ERROR', exitCode: 2 });
+  if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(url.protocol) || !url.hostname) {
+    throw new MtUseError('Only HTTP CONNECT and SOCKS5 proxies are supported for direct WSS.', { code: 'CONFIGURATION_ERROR', exitCode: 2 });
   }
   return {
     protocol: url.protocol,
     host: url.hostname,
-    port: url.port ? Number(url.port) : (url.protocol === 'https:' ? 443 : 80),
+    port: url.port ? Number(url.port) : (url.protocol.startsWith('socks') ? 1080 : (url.protocol === 'https:' ? 443 : 80)),
     username: decodeURIComponent(url.username || ''),
     password: decodeURIComponent(url.password || ''),
   };
+}
+
+// SOCKS5 CONNECT with a domain-name target (remote DNS, socks5h
+// semantics): the broker sees one stable egress IP — the tunnel exit —
+// instead of this VM's rotating direct egress, whose changes can
+// invalidate the resume token and force a password login.
+export function socks5Handshake(socket, proxy, host, port) {
+  return new Promise((resolve, reject) => {
+    let stage = 'greeting';
+    let buffer = Buffer.alloc(0);
+    const fail = (error) => { socket.off('data', onData); reject(error); };
+    const onData = (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      try {
+        if (stage === 'greeting') {
+          if (buffer.length < 2) return;
+          const [version, method] = buffer;
+          buffer = buffer.subarray(2);
+          if (version !== 5 || method === 0xff) return fail(new Error('SOCKS5: no acceptable auth method.'));
+          if (method === 0x02) {
+            stage = 'auth';
+            const user = Buffer.from(proxy.username || '');
+            const pass = Buffer.from(proxy.password || '');
+            socket.write(Buffer.concat([Buffer.from([1, user.length]), user, Buffer.from([pass.length]), pass]));
+            return;
+          }
+          stage = 'connect';
+          sendConnect();
+          return;
+        }
+        if (stage === 'auth') {
+          if (buffer.length < 2) return;
+          const status = buffer[1];
+          buffer = buffer.subarray(2);
+          if (status !== 0) return fail(new Error('SOCKS5: authentication failed.'));
+          stage = 'connect';
+          sendConnect();
+          return;
+        }
+        if (stage === 'connect') {
+          if (buffer.length < 4) return;
+          const [, status, , atyp] = buffer;
+          if (status !== 0) return fail(new Error(`SOCKS5: connect rejected (code ${status}).`));
+          let addrLen;
+          if (atyp === 1) addrLen = 4;
+          else if (atyp === 4) addrLen = 16;
+          else if (atyp === 3) {
+            if (buffer.length < 5) return;
+            addrLen = buffer[4] + 1;
+          } else return fail(new Error(`SOCKS5: unknown address type ${atyp}.`));
+          if (buffer.length < 4 + addrLen + 2) return;
+          const rest = buffer.subarray(4 + addrLen + 2);
+          socket.off('data', onData);
+          if (rest.length) socket.unshift(rest);
+          resolve();
+        }
+      } catch (error) {
+        fail(error);
+      }
+    };
+    const sendConnect = () => {
+      const hostBytes = Buffer.from(host);
+      socket.write(Buffer.concat([
+        Buffer.from([5, 1, 0, 3, hostBytes.length]), hostBytes,
+        Buffer.from([(port >> 8) & 0xff, port & 0xff]),
+      ]));
+    };
+    socket.on('data', onData);
+    socket.write(proxy.username
+      ? Buffer.from([5, 2, 0, 2])
+      : Buffer.from([5, 1, 0]));
+  });
 }
 
 export async function openProxyTunnel(proxy, host, port, timeoutMs = 15_000) {
@@ -59,6 +189,13 @@ export async function openProxyTunnel(proxy, host, port, timeoutMs = 15_000) {
     socket.once('error', fail);
     socket.once('timeout', () => fail(new Error('Proxy CONNECT timed out.')));
     socket.once('connect', () => {
+      if (proxy.protocol.startsWith('socks')) {
+        socks5Handshake(socket, proxy, host, port).then(() => {
+          socket.setTimeout(0);
+          resolve();
+        }, fail);
+        return;
+      }
       const lines = [
         `CONNECT ${host}:${port} HTTP/1.1`,
         `Host: ${host}:${port}`,
@@ -144,16 +281,7 @@ export class WssTransport {
       connectTls(this.endpoint, this.env, this.timeoutMs).then((socket) => {
         this.socket = socket;
         const sendUpgrade = () => {
-        const lines = [
-          `GET ${path || '/terminal'} HTTP/1.1`,
-          `Host: ${port === 443 ? host : `${host}:${port}`}`,
-          'Upgrade: websocket',
-          'Connection: Upgrade',
-          `Sec-WebSocket-Key: ${key}`,
-          'Sec-WebSocket-Version: 13',
-          'User-Agent: mt-use/0.2 direct-protocol',
-        ];
-        if (cookie) lines.push(`Cookie: ${cookie}`);
+        const lines = upgradeRequestLines(this.endpoint, key, cookie, this.env);
         this.socket.write(`${lines.join('\r\n')}\r\n\r\n`);
         };
         if (this.socket.authorized || this.socket.encrypted) sendUpgrade();
@@ -224,6 +352,7 @@ export class WssTransport {
       const first = this.buffer[0];
       const second = this.buffer[1];
       const fin = Boolean(first & 0x80);
+      const rsv1 = Boolean(first & 0x40);
       const opcode = first & 0x0f;
       const masked = Boolean(second & 0x80);
       let length = second & 0x7f;
@@ -265,17 +394,41 @@ export class WssTransport {
           const message = Buffer.concat(this.fragments);
           this.fragments = [];
           this.fragmentOpcode = null;
-          this.onMessage?.(message);
+          this.deliverMessage(message, this.fragmentCompressed);
+          this.fragmentCompressed = false;
         }
         continue;
       }
       if (opcode === 0x1 || opcode === 0x2) {
-        if (fin) this.onMessage?.(payload);
+        if (fin) this.deliverMessage(payload, rsv1);
         else {
           this.fragmentOpcode = opcode;
+          this.fragmentCompressed = rsv1;
           this.fragments = [payload];
         }
       }
+    }
+  }
+
+  // permessage-deflate (RFC 7692): RSV1 on the first frame of a message
+  // marks the whole message as raw-deflate compressed with the
+  // 00 00 FF FF tail stripped. Chrome offers the extension on every
+  // upgrade; a gateway that accepts it may compress, so inflate here.
+  deliverMessage(message, compressed) {
+    if (!compressed) {
+      this.onMessage?.(message);
+      return;
+    }
+    try {
+      // Z_SYNC_FLUSH: a sync-flushed stream has no final block, so a
+      // plain inflateRawSync (Z_FINISH) throws "unexpected end of file".
+      const inflated = zlib.inflateRawSync(
+        Buffer.concat([message, Buffer.from([0x00, 0x00, 0xff, 0xff])]),
+        { finishFlush: zlib.constants.Z_SYNC_FLUSH },
+      );
+      this.onMessage?.(inflated);
+    } catch {
+      this.close();
     }
   }
 

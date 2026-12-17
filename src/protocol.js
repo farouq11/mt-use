@@ -4,9 +4,9 @@ import zlib from 'node:zlib';
 // the MIT-licensed mt5direct documentation/source. See NOTICE.md.
 export const CMD = Object.freeze({
   HELLO: 0, LOGOUT: 2, ACCOUNT: 3, INIT_TRADING: 4, HISTORY: 5,
-  SUBSCRIBE: 7, TICK: 8, SYMBOL_TYPES: 9, TRADE_TRANSACTION: 10,
+  SUBSCRIBE: 7, TICK: 8, SYMBOL_TYPES: 9, TRADE_TRANSACTION: 10, LOGIN_STATUS: 15,
   CANDLES: 11, TRADE: 12, RESOLVE: 18, TRADE_RESULT: 19,
-  LOGIN: 28, SYMBOLS: 34, PING: 51,
+  LOGIN: 28, INIT: 29, SYMBOLS: 34, PING: 51,
 });
 
 export const EXEC = Object.freeze({ INSTANT_NOPX: 0, INSTANT_PX: 1, MARKET: 3, EXCHANGE: 4 });
@@ -96,6 +96,27 @@ export function loginPayload({ login, password = '', token = Buffer.alloc(0), um
     [FIELD.UINT64, BigInt(login)],
     [FIELD.BUFFER, token.subarray(0, 160), 160],
     [FIELD.UINT64, BigInt(um)],
+    [FIELD.UINT64, 0],
+  ]);
+}
+
+// Cmd 29 (INIT) is the web terminal's pre-login session init: same
+// field layout as the login payload up to the URL field, then a zero
+// u64 where the login number would sit. The official terminal sends
+// it after bootstrap and before cmd 28 (pymt5 mirrors the terminal JS;
+// mt5direct proves the server also accepts login without it).
+export function initPayload({ password = '', deviceId }) {
+  return serialize([
+    [FIELD.UINT32, 0],
+    [FIELD.WCHAR, password, 64],
+    [FIELD.WCHAR, '', 128],
+    [FIELD.BUFFER, deviceId, 16],
+    [FIELD.WCHAR, '', 64],
+    [FIELD.WCHAR, '', 64],
+    [FIELD.UINT64, 0],
+    [FIELD.WCHAR, '', 128],
+    [FIELD.UINT32, 0],
+    [FIELD.WCHAR, '', 256],
     [FIELD.UINT64, 0],
   ]);
 }

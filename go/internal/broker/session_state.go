@@ -40,11 +40,32 @@ func safeServerName(server string) string {
 	}, server)
 }
 
+// runDir anchors the resume state to ONE directory per account. It used
+// to be resolved relative to the process working directory ("run/..."),
+// so a daemon or CLI started outside the repo root silently created a
+// fresh run/ directory, a fresh device ID, and a fresh password login —
+// the multi-device pattern prop analytics reject. MT_USE_RUN_DIR (which
+// the supervisors export) wins; otherwise the directory is anchored to
+// the executable location (bin/ -> repo root), never the CWD.
+func runDir() string {
+	if dir := os.Getenv("MT_USE_RUN_DIR"); dir != "" {
+		return dir
+	}
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		if filepath.Base(dir) == "bin" {
+			dir = filepath.Dir(dir)
+		}
+		return filepath.Join(dir, "run")
+	}
+	return "run"
+}
+
 func sessionStatePath(login uint64, server string) string {
 	if path := os.Getenv("MT5_SESSION_FILE"); path != "" {
 		return path
 	}
-	return filepath.Join("run", fmt.Sprintf(".session-%s-%d.json", safeServerName(server), login))
+	return filepath.Join(runDir(), fmt.Sprintf(".session-%s-%d.json", safeServerName(server), login))
 }
 
 // loadPersistedSession returns nil, nil when no usable resume state exists

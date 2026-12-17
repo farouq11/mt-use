@@ -21,6 +21,7 @@ test('supervisor is single-instance: a second start exits without a duplicate da
     MT_USE_RUN_DIR: dir,
     MTUSED_GO_BIN: stub,
     MT5_PASSWORD_FILE: join(dir, 'cred'),
+    MT5_LOGIN: 'test-login',
   };
 
   const first = spawn('bash', [script], { env, detached: true });

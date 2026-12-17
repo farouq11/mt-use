@@ -14,13 +14,25 @@
 # what bring it back afterwards.
 set -u
 cd "$(dirname "$0")/.." || exit 1
-if [ -z "${MT5_LOGIN:-}" ] && [ -f "run/.fenefx-login" ]; then MT5_LOGIN="$(cat "run/.fenefx-login")"; fi
-export MT5_LOGIN="${MT5_LOGIN:?set MT5_LOGIN or create run/.fenefx-login}"
+RUN_DIR="${MT_USE_RUN_DIR:-run}"
+if [ -z "${MT5_LOGIN:-}" ] && [ -f "$RUN_DIR/.fenefx-login" ]; then MT5_LOGIN="$(cat "$RUN_DIR/.fenefx-login")"; fi
+export MT5_LOGIN="${MT5_LOGIN:?set MT5_LOGIN or create $RUN_DIR/.fenefx-login}"
 export MT5_SERVER='FeneFX-Server'
 export MT5_HOST=terminal.fenefx.com
 export MT_USE_ALLOW_TRADING=1
+# Stable egress: route through the local SOCKS5 tunnel when it is up, so
+# the broker sees one fixed exit IP instead of this VM's rotating direct
+# egress (whose changes can invalidate the resume token). An explicit
+# MT_USE_PROXY always wins; MT_USE_PROXY=direct disables the tunnel.
+if [ -z "${MT_USE_PROXY:-}" ]; then
+  if (exec 3<>/dev/tcp/127.0.0.1/10808) 2>/dev/null; then
+    exec 3>&- 3<&-
+    export MT_USE_PROXY="socks5h://127.0.0.1:10808"
+  fi
+elif [ "${MT_USE_PROXY}" = "direct" ]; then
+  unset MT_USE_PROXY
+fi
 export MT5_PASSWORD_FILE="${MT5_PASSWORD_FILE:-$PWD/run/.fenefx-cred}"
-RUN_DIR="${MT_USE_RUN_DIR:-run}"
 SOCKET="$RUN_DIR/mtused-fenefx.sock"
 LOG="$RUN_DIR/mtused-fenefx.log"
 DAEMON_BIN="${MTUSED_GO_BIN:-./bin/mtused-go}"

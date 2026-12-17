@@ -55,6 +55,9 @@ type Daemon struct {
 	clients     map[*client]bool
 	snapshot    broker.Snapshot
 	idempotency map[string]any
+	sessionUp   bool
+	sessionErr  string
+	authMethod  string
 }
 
 func (d *Daemon) Start(ctx context.Context) error {
@@ -63,13 +66,13 @@ func (d *Daemon) Start(ctx context.Context) error {
 	}
 	d.idempotency = map[string]any{}
 	d.Session.SetEventHandler(d.broadcast)
-	if err := d.Session.Start(ctx); err != nil {
-		return err
-	}
-	snapshot, err := d.Session.Snapshot(ctx)
-	if err == nil {
-		d.snapshot = snapshot
-	}
+	// The broker session starts in a retry loop, not as a fatal gate:
+	// exiting on a transient transport failure made the supervisor
+	// restart the whole process, and every restart is a fresh WSS
+	// upgrade and login attempt on the broker log. One process now
+	// retries the session with backoff while the socket stays up and
+	// health reports the session state.
+	go d.sessionLoop(ctx)
 	if err := os.MkdirAll(filepath.Dir(d.SocketPath), 0o700); err != nil {
 		return err
 	}
@@ -89,8 +92,58 @@ func (d *Daemon) Start(ctx context.Context) error {
 	return nil
 }
 
+func (d *Daemon) sessionLoop(ctx context.Context) {
+	delay := 3 * time.Second
+	for {
+		err := d.Session.Start(ctx)
+		if err == nil {
+			d.mu.Lock()
+			d.sessionUp = true
+			d.sessionErr = ""
+			d.mu.Unlock()
+			if snapshot, serr := d.Session.Snapshot(ctx); serr == nil {
+				d.mu.Lock()
+				d.snapshot = snapshot
+				d.mu.Unlock()
+			}
+			d.broadcast("session_up", map[string]any{})
+			return
+		}
+		d.mu.Lock()
+		d.sessionUp = false
+		d.sessionErr = err.Error()
+		d.mu.Unlock()
+		d.broadcast("session_start_failed", map[string]any{"error": err.Error(), "retry_in_seconds": int(delay.Seconds())})
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		if delay < 60*time.Second {
+			delay *= 2
+		}
+	}
+}
+
+func (d *Daemon) sessionReady() (bool, string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.sessionUp, d.sessionErr
+}
+
 func (d *Daemon) broadcast(eventType string, payload any) {
 	d.mu.Lock()
+	if eventType == "session_dead" {
+		d.sessionUp = false
+		d.sessionErr = "forced logout by server (cmd 15); not re-logging in automatically"
+	}
+	if eventType == "authenticated" {
+		if payloadMap, ok := payload.(map[string]any); ok {
+			if method, ok := payloadMap["method"].(string); ok {
+				d.authMethod = method
+			}
+		}
+	}
 	d.seq++
 	event := map[string]any{"event": eventType, "seq": d.seq, "time": time.Now().UnixMilli(), "payload": payload}
 	clients := make([]*client, 0, len(d.clients))
@@ -105,7 +158,6 @@ func (d *Daemon) broadcast(eventType string, payload any) {
 	}
 }
 func (d *Daemon) refreshLoop(ctx context.Context) {
-	_, _ = d.Session.Quote(ctx, "XAUUSD")
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -113,6 +165,9 @@ func (d *Daemon) refreshLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if up, _ := d.sessionReady(); !up {
+				continue
+			}
 			snapshot, err := d.Session.Snapshot(ctx)
 			if err == nil {
 				d.snapshot = snapshot
@@ -168,16 +223,23 @@ func readFrame(reader io.Reader) ([]byte, error) {
 func (d *Daemon) health() map[string]any {
 	d.mu.Lock()
 	clients := len(d.clients)
+	sessionUp, sessionErr, authMethod := d.sessionUp, d.sessionErr, d.authMethod
 	d.mu.Unlock()
 	return map[string]any{
 		"ok": true, "daemon": "mt-used", "implementation": "go", "phase": 2,
 		"transport": "unix-socket-length-prefixed-json", "mock": d.Mock,
 		"socket": d.SocketPath, "started_at": d.started.UnixMilli(),
 		"uptime_ms": time.Since(d.started).Milliseconds(), "clients": clients, "seq": d.seq,
+		"session_up": sessionUp, "session_error": sessionErr, "auth_method": authMethod,
 	}
 }
 
 func (d *Daemon) handle(ctx context.Context, c *client, req Request) (any, error) {
+	if req.Method != "health" && req.Method != "subscribe" {
+		if up, sessionErr := d.sessionReady(); !up {
+			return nil, fmt.Errorf("broker session is not up yet: %s", sessionErr)
+		}
+	}
 	switch req.Method {
 	case "health":
 		return d.health(), nil

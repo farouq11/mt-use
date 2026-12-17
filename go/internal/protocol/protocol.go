@@ -24,11 +24,13 @@ const (
 	CmdTick             uint16 = 8
 	CmdSymbolTypes      uint16 = 9
 	CmdTradeTransaction uint16 = 10
+	CmdLoginStatus      uint16 = 15
 	CmdCandles          uint16 = 11
 	CmdTrade            uint16 = 12
 	CmdResolve          uint16 = 18
 	CmdTradeResult      uint16 = 19
 	CmdLogin            uint16 = 28
+	CmdInit             uint16 = 29
 	CmdSymbols          uint16 = 34
 	CmdPing             uint16 = 51
 )
@@ -187,6 +189,26 @@ func LoginPayload(login uint64, password, host string, deviceID, token []byte, u
 	out = appendU64(out, login)
 	out = append(out, fixedBytes(token, 160)...)
 	out = appendU64(out, um)
+	out = appendU64(out, 0)
+	return out
+}
+
+// InitPayload builds the cmd 29 pre-login session init: the login
+// payload layout up to the URL field, then a zero u64 where the login
+// number would sit. The web terminal sends it after bootstrap and
+// before cmd 28.
+func InitPayload(password string, deviceID []byte) []byte {
+	var out []byte
+	out = appendU32(out, 0)
+	out = append(out, wchar(password, 64)...)
+	out = append(out, wchar("", 128)...)
+	out = append(out, fixedBytes(deviceID, 16)...)
+	out = append(out, wchar("", 64)...)
+	out = append(out, wchar("", 64)...)
+	out = appendU64(out, 0)
+	out = append(out, wchar("", 128)...)
+	out = appendU32(out, 0)
+	out = append(out, wchar("", 256)...)
 	out = appendU64(out, 0)
 	return out
 }

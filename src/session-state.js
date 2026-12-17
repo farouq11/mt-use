@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // Persisted MT5 resume state, shared byte-for-byte with the Go daemon
 // (go/internal/broker/session_state.go). A human terminal logs in with a
@@ -14,14 +15,27 @@ export function safeServerName(server) {
   return String(server || '').replace(/[^A-Za-z0-9-]/g, '-');
 }
 
+// The resume state must live in ONE place per account. It used to be
+// resolved relative to the process working directory ("run/..."), so a
+// CLI run or daemon started outside the repo root silently created a
+// fresh run/ directory, a fresh device ID, and a fresh password login —
+// exactly the multi-device pattern prop analytics reject. Anchor the
+// default to the package root (the parent of src/), honor MT_USE_RUN_DIR
+// (the supervisors already export it), and keep the explicit per-file
+// overrides winning.
+export function runDir(env = process.env) {
+  if (env.MT_USE_RUN_DIR) return env.MT_USE_RUN_DIR;
+  return path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'run');
+}
+
 export function sessionStatePath(env, server, login) {
   if (env.MT5_SESSION_FILE) return env.MT5_SESSION_FILE;
-  return path.join('run', `.session-${safeServerName(server)}-${login}.json`);
+  return path.join(runDir(env), `.session-${safeServerName(server)}-${login}.json`);
 }
 
 export function deviceIdPath(env, server, login) {
   if (env.MT5_DEVICE_ID_FILE) return env.MT5_DEVICE_ID_FILE;
-  return path.join('run', `.device-id-${safeServerName(server)}-${login}`);
+  return path.join(runDir(env), `.device-id-${safeServerName(server)}-${login}`);
 }
 
 function writePrivateAtomic(filePath, content) {

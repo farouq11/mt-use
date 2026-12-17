@@ -1,7 +1,73 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
 import { MtUseError } from './errors.js';
+import { browserPageHeaders, openProxyTunnel, proxyForHost } from './transport.js';
+
+// Discovery must leave from the same egress as the WSS: fetching the
+// terminal page from the VM's rotating direct egress while the WSS
+// runs through the stable tunnel would show the broker two different
+// IPs for one session. When a proxy is configured, fetch through it.
+async function proxiedFetch(url, { headers, timeoutMs, env }) {
+  const target = new URL(url);
+  const proxy = proxyForHost(env, target.hostname);
+  if (!proxy) return null;
+  const port = Number(target.port || 443);
+  const tunnel = await openProxyTunnel(proxy, target.hostname, port, timeoutMs);
+  const socket = tls.connect({ socket: tunnel, servername: target.hostname, rejectUnauthorized: true });
+  // Speak HTTP/1.1 directly over the TLS socket: handing a
+  // pre-connecting TLSSocket to https.request's agent races the
+  // handshake (EPROTO "wrong version number" against this gateway).
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error('Discovery request timed out.'));
+    }, timeoutMs);
+    const chunks = [];
+    socket.on('error', (error) => { clearTimeout(timer); reject(error); });
+    socket.on('data', (chunk) => chunks.push(chunk));
+    socket.on('end', () => {
+      clearTimeout(timer);
+      const raw = Buffer.concat(chunks);
+      const split = raw.indexOf('\r\n\r\n');
+      if (split < 0) return reject(new Error('Discovery response was not HTTP.'));
+      const head = raw.subarray(0, split).toString('latin1');
+      const status = Number(head.split(' ')[1] || 0);
+      let body = raw.subarray(split + 4);
+      if (/transfer-encoding:\s*chunked/i.test(head)) body = decodeChunked(body);
+      resolve({
+        ok: status >= 200 && status < 300,
+        status,
+        text: async () => body.toString('utf8'),
+      });
+    });
+    socket.on('secureConnect', () => {
+      const lines = [
+        `GET ${target.pathname + target.search} HTTP/1.1`,
+        `Host: ${target.hostname}`,
+        ...Object.entries(headers).map(([name, value]) => `${name}: ${value}`),
+        'Connection: close',
+        '', '',
+      ];
+      socket.write(lines.join('\r\n'));
+    });
+  });
+}
+
+function decodeChunked(buffer) {
+  const parts = [];
+  let offset = 0;
+  while (offset < buffer.length) {
+    const lineEnd = buffer.indexOf('\r\n', offset);
+    if (lineEnd < 0) break;
+    const size = parseInt(buffer.subarray(offset, lineEnd).toString('latin1'), 16);
+    if (!Number.isFinite(size) || size <= 0) break;
+    parts.push(buffer.subarray(lineEnd + 2, lineEnd + 2 + size));
+    offset = lineEnd + 2 + size + 2;
+  }
+  return Buffer.concat(parts);
+}
 
 // Host discovery follows the observed MT5 web-terminal announcement format.
 // It is a plain HTTPS network request: no browser, no remote JS execution.
@@ -114,11 +180,12 @@ export class Discovery {
     const url = `https://${host}:${port}${terminalPath}`;
     let response;
     try {
-      response = await this.fetch(url, {
-        redirect: 'manual',
-        signal: AbortSignal.timeout(timeoutMs),
-        headers: { 'user-agent': 'mt-use/0.2 direct-protocol' },
-      });
+      response = await proxiedFetch(url, { headers: browserPageHeaders(this.env), timeoutMs, env: this.env })
+        || await this.fetch(url, {
+          redirect: 'manual',
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: browserPageHeaders(this.env),
+        });
     } catch (error) {
       throw new MtUseError(`Could not verify MT5 host ${host}:${port}: ${error.message}`, {
         code: 'HOST_VERIFICATION_FAILED', exitCode: 3,
@@ -136,12 +203,40 @@ export class Discovery {
         code: 'HOST_VERIFICATION_FAILED', exitCode: 3,
       });
     }
+    // A browser loads the terminal page's JS/CSS assets before it
+    // opens the WSS. Mirror that subresource traffic (best-effort,
+    // same egress) so the page-load → WSS sequence matches a real
+    // terminal visit instead of a bare socket upgrade.
+    await this.fetchPageAssets(page, url, timeoutMs).catch(() => {});
     return (params.servers || [])
       .filter((entry) => entry?.server)
       .map((entry) => ({
         host, port, path: terminalPath, server: entry.server,
         broker: params.broker?.name || '', build: Number(params.build || 0),
       }));
+  }
+
+  async fetchPageAssets(page, pageUrl, timeoutMs) {
+    const assets = [...String(page).matchAll(/<(?:script|link)[^>]+(?:src|href)=["']([^"']+)["']/gi)]
+      .map((match) => match[1])
+      .filter((href) => /\.(?:js|css|wasm)(?:\?|$)/i.test(href))
+      .slice(0, 8);
+    const headers = {
+      ...browserPageHeaders(this.env),
+      accept: '*/*',
+      referer: pageUrl,
+      'sec-fetch-dest': 'script',
+      'sec-fetch-mode': 'no-cors',
+      'sec-fetch-site': 'same-origin',
+    };
+    delete headers['sec-fetch-user'];
+    delete headers['upgrade-insecure-requests'];
+    for (const href of assets) {
+      const assetUrl = new URL(href, pageUrl).toString();
+      const response = await proxiedFetch(assetUrl, { headers, timeoutMs, env: this.env })
+        || await this.fetch(assetUrl, { headers, signal: AbortSignal.timeout(timeoutMs) }).catch(() => null);
+      await response?.text?.().catch(() => {});
+    }
   }
 
   async resolve({ server, host, endpoint } = {}) {

@@ -1,9 +1,9 @@
 import { AuthState } from './auth.js';
-import { usableToken } from './session-state.js';
+import { loadSessionState, usableToken } from './session-state.js';
 import { Discovery } from './discovery.js';
 import { MtUseError, unsupportedError, validationError } from './errors.js';
 import {
-  CMD, PROTOCOL_ACTION, loginPayload, parseTicks, parseTradeResult,
+  CMD, PROTOCOL_ACTION, initPayload, loginPayload, parseTicks, parseTradeResult,
   parseTradeTransactions,
 } from './protocol.js';
 import { Mt5Session } from './transport.js';
@@ -56,9 +56,20 @@ export class DirectBackend {
 
   async initialize(params = {}) {
     if (this.session?.isOpen) return this.connectionInfo();
+    // Pin the broker host that minted the persisted token: resuming on
+    // a different announced host risks a token rejection, and a
+    // rejection forces the one password login we exist to avoid.
+    let preferredHost = params.host;
+    if (!preferredHost && !params.endpoint && !this.env.MT5_HOST && !this.env.MT5_ENDPOINT) {
+      const login = this.auth.configuredLogin(params);
+      const serverName = params.server || this.env.MT5_SERVER || '';
+      if (login && serverName) {
+        preferredHost = loadSessionState(this.env, serverName, login)?.host || undefined;
+      }
+    }
     this.endpoint = await this.discovery.resolve({
       server: params.server,
-      host: params.host,
+      host: preferredHost,
       endpoint: params.endpoint,
     });
     // Load the persisted resume identity (token/cookie/device) before
@@ -72,6 +83,7 @@ export class DirectBackend {
       env: this.env,
       onFrame: (frame) => this.dispatch(frame),
     });
+    this.initSent = false;
     await this.session.connect(this.auth.cookie);
     this.auth.cookie = this.session.cookie;
     if (usableToken(this.auth.token)) this.auth.persist();
@@ -82,6 +94,11 @@ export class DirectBackend {
     return {
       connected: Boolean(this.session?.isOpen),
       logged_in: this.loggedIn,
+      // How the current session authenticated: 'token' means the stored
+      // session resumed (no new password login on the broker log),
+      // 'password' means a fresh login happened. Surfaced so login
+      // churn is provable instead of guessed.
+      auth_method: this.lastAuthMethod || null,
       login: this.auth.loginId || this.auth.configuredLogin() || null,
       server: this.endpoint?.server || this.env.MT5_SERVER || null,
       host: this.endpoint?.host || null,
@@ -92,6 +109,18 @@ export class DirectBackend {
   }
 
   dispatch(frame) {
+    if (frame.cmd === CMD.LOGIN_STATUS) {
+      // Cmd 15: server forced-logout / session-expiry push. The
+      // session is dead server-side; stop the heartbeat and do NOT
+      // auto-reconnect or re-login — hammering a fresh login after a
+      // forced logout is the churn prop analytics punish.
+      this.sessionDead = true;
+      this.loggedIn = false;
+      this.lastError = { code: 'SESSION_DEAD', message: 'server forced logout (cmd 15); not re-logging in automatically' };
+      this.stopHeartbeat();
+      this.session?.close();
+      return;
+    }
     if (frame.cmd === CMD.TICK) {
       for (const tick of parseTicks(frame.payload, this.taMap)) {
         tick.received_at = Date.now();
@@ -123,8 +152,26 @@ export class DirectBackend {
   // once when there is no token, or when the server explicitly rejects
   // the token (expired/revoked). A timeout/transport error is NOT a
   // rejection and must not turn into a fresh password login.
+  // Cmd 29 pre-login init, sent once per connection exactly like the
+  // web terminal: with the entered password on a password login, with
+  // an empty password on a token resume. Best-effort: the server
+  // accepts cmd 28 without it, so an INIT failure never blocks or
+  // reroutes authentication.
+  async sendInit(withPassword) {
+    if (this.initSent) return;
+    this.initSent = true;
+    try {
+      await this.session.request(CMD.INIT, initPayload({
+        password: withPassword ? this.auth.password() : '',
+        deviceId: this.auth.deviceId,
+      }), { timeoutMs: Math.min(this.timeoutMs, 5_000), allowTimeoutNull: true, operation: 'MT5 session init' });
+    } catch { /* proceed to login; INIT is a mirror, not a gate */ }
+  }
+
   async authenticate(login) {
-    if (usableToken(this.auth.token) && this.auth.loginId === login) {
+    const resuming = usableToken(this.auth.token) && this.auth.loginId === login;
+    await this.sendInit(!resuming);
+    if (resuming) {
       const frame = await this.session.request(CMD.LOGIN, loginPayload({
         login,
         token: this.auth.token,
@@ -136,6 +183,7 @@ export class DirectBackend {
         this.auth.cookie = this.session.cookie;
         this.auth.acceptLogin(login, this.endpoint.server, frame.payload, this.endpoint.host);
         this.loggedIn = true;
+        this.lastAuthMethod = 'token';
         return 'token';
       }
       if (!frame) {
@@ -162,6 +210,7 @@ export class DirectBackend {
     this.auth.cookie = this.session.cookie;
     this.auth.acceptLogin(login, this.endpoint.server, frame.payload, this.endpoint.host);
     this.loggedIn = true;
+    this.lastAuthMethod = 'password';
     return 'password';
   }
 
@@ -200,8 +249,10 @@ export class DirectBackend {
         this.endpoint = endpoint;
         this.session = this.sessionFactory(endpoint, {
           timeoutMs: this.timeoutMs,
+          env: this.env,
           onFrame: (frame) => this.dispatch(frame),
         });
+        this.initSent = false;
         await this.session.connect(this.auth.cookie);
         this.auth.cookie = this.session.cookie;
         if (usableToken(this.auth.token)) this.auth.persist();
@@ -225,7 +276,7 @@ export class DirectBackend {
         this.heartbeatFailures = 0;
       } catch {
         this.heartbeatFailures += 1;
-        if (autoReconnect && this.heartbeatFailures >= 2) {
+        if (autoReconnect && !this.sessionDead && this.heartbeatFailures >= 2) {
           this.heartbeatFailures = 0;
           await this.reconnect().catch(() => {});
         }

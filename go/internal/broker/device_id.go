@@ -41,7 +41,7 @@ func deviceIDPath(login uint64, server string) string {
 	if path := os.Getenv("MT5_DEVICE_ID_FILE"); path != "" {
 		return path
 	}
-	return filepath.Join("run", fmt.Sprintf(".device-id-%s-%d", safeServerName(server), login))
+	return filepath.Join(runDir(), fmt.Sprintf(".device-id-%s-%d", safeServerName(server), login))
 }
 
 func writeDeviceID(path string, id []byte) error {

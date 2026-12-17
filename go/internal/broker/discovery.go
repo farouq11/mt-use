@@ -65,6 +65,26 @@ func splitAddress(address string) (string, int, error) {
 
 func discoveryClients() []*http.Client {
 	redirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	// When a proxy is configured, discovery must use it and only it:
+	// fetching the terminal page from the VM's rotating direct egress
+	// while the WSS runs through the stable tunnel would show the
+	// broker two different IPs for one session. The direct fallback
+	// below exists only for the no-proxy configuration.
+	if raw := os.Getenv("MT_USE_PROXY"); raw != "" {
+		if parsed, err := url.Parse(raw); err == nil {
+			return []*http.Client{{
+				Timeout:       10 * time.Second,
+				CheckRedirect: redirect,
+				Transport: &http.Transport{
+					Proxy:                 http.ProxyURL(parsed),
+					TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+					ForceAttemptHTTP2:     false,
+					TLSHandshakeTimeout:   10 * time.Second,
+					ResponseHeaderTimeout: 10 * time.Second,
+				},
+			}}
+		}
+	}
 	// Some broker hosts intermittently close the environment proxy tunnel
 	// (EOF on /terminal) while the same TLS-verified host answers directly.
 	// Try the configured proxy first, then a direct HTTP/1.1 connection.
@@ -106,8 +126,7 @@ func fetchTerminalPage(ctx context.Context, url string, clients []*http.Client) 
 			if err != nil {
 				return nil, err
 			}
-			request.Header.Set("User-Agent", "mt-used-go direct-protocol")
-			request.Header.Set("Accept", "text/html,application/xhtml+xml")
+			browserPageHeaders(request.Header)
 			response, err := client.Do(request)
 			if err == nil {
 				return response, nil
@@ -116,6 +135,52 @@ func fetchTerminalPage(ctx context.Context, url string, clients []*http.Client) 
 		}
 	}
 	return nil, lastErr
+}
+
+var assetPattern = regexp.MustCompile(`(?i)<(?:script|link)[^>]+(?:src|href)=["']([^"']+)["']`)
+
+func fetchPageAssets(ctx context.Context, page []byte, pageURL string) {
+	base, err := url.Parse(pageURL)
+	if err != nil {
+		return
+	}
+	clients := discoveryClients()
+	count := 0
+	for _, match := range assetPattern.FindAllSubmatch(page, -1) {
+		if count >= 8 {
+			break
+		}
+		href := string(match[1])
+		lower := strings.ToLower(href)
+		if !strings.Contains(lower, ".js") && !strings.Contains(lower, ".css") && !strings.Contains(lower, ".wasm") {
+			continue
+		}
+		assetURL, err := base.Parse(href)
+		if err != nil {
+			continue
+		}
+		count++
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL.String(), nil)
+		if err != nil {
+			continue
+		}
+		browserPageHeaders(request.Header)
+		request.Header.Set("Accept", "*/*")
+		request.Header.Set("Referer", pageURL)
+		request.Header.Set("Sec-Fetch-Dest", "script")
+		request.Header.Set("Sec-Fetch-Mode", "no-cors")
+		request.Header.Set("Sec-Fetch-Site", "same-origin")
+		request.Header.Del("Sec-Fetch-User")
+		request.Header.Del("Upgrade-Insecure-Requests")
+		for _, client := range clients {
+			response, err := client.Do(request)
+			if err == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4*1024*1024))
+				response.Body.Close()
+				break
+			}
+		}
+	}
 }
 
 func inspectEndpoint(ctx context.Context, host string, port int, path string) ([]Endpoint, error) {
@@ -150,6 +215,11 @@ func inspectEndpoint(ctx context.Context, host string, port int, path string) ([
 	if err := json.Unmarshal(match[1], &params); err != nil {
 		return nil, err
 	}
+	// A browser loads the terminal page's JS/CSS assets before it
+	// opens the WSS. Mirror that subresource traffic (best-effort,
+	// same egress) so the page-load → WSS sequence matches a real
+	// terminal visit instead of a bare socket upgrade.
+	fetchPageAssets(ctx, body, fmt.Sprintf("https://%s:%d%s", host, port, path))
 	var endpoints []Endpoint
 	for _, server := range params.Servers {
 		if server.Server != "" {
@@ -160,6 +230,14 @@ func inspectEndpoint(ctx context.Context, host string, port int, path string) ([
 }
 
 func ResolveEndpoint(ctx context.Context) (Endpoint, error) {
+	return resolveEndpoint(ctx, "")
+}
+
+// resolveEndpoint prefers preferredHost (the host that minted the
+// persisted token) over the builtin registry address when no explicit
+// MT5_HOST/MT5_ENDPOINT is configured: resuming on a different
+// announced host risks a token rejection and a forced password login.
+func resolveEndpoint(ctx context.Context, preferredHost string) (Endpoint, error) {
 	wanted := os.Getenv("MT5_SERVER")
 	if raw := os.Getenv("MT5_ENDPOINT"); raw != "" {
 		parsed, err := url.Parse(raw)
@@ -202,6 +280,9 @@ func ResolveEndpoint(ctx context.Context) (Endpoint, error) {
 		return Endpoint{}, fmt.Errorf("host does not announce server %s", wanted)
 	}
 	address, ok := builtinServers[wanted]
+	if preferredHost != "" {
+		address, ok = preferredHost, true
+	}
 	if !ok {
 		return Endpoint{}, fmt.Errorf("MT5_SERVER is required or unknown; set MT5_HOST/MT5_ENDPOINT")
 	}

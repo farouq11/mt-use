@@ -37,7 +37,13 @@ const withAge = (entry) => entry ? { ...entry.value, received_at: entry.received
 export class MtUseDaemon {
   constructor(options = {}) {
     this.socketPath = options.socketPath || process.env.MT_USE_SOCKET || path.join(process.env.XDG_RUNTIME_DIR || '/tmp', 'mt-use.sock');
-    this.client = options.client || createClient(options);
+    // The daemon owns the one direct broker session; its internal
+    // client must never route through a daemon socket (its own stale
+    // socket file could otherwise make it talk to itself).
+    this.client = options.client || createClient({
+      ...options,
+      env: { ...(options.env || process.env), MT_USE_VIA_DAEMON: '0' },
+    });
     this.mock = Boolean(options.mock ?? this.client.mock);
     this.symbols = options.symbols || ['XAUUSD'];
     this.quoteIntervalMs = Number(options.quoteIntervalMs ?? 250);
@@ -52,12 +58,11 @@ export class MtUseDaemon {
   }
 
   async start() {
-    if (!this.mock) {
-      await this.client.initialize();
-      await this.client.login({}, { confirm: true });
-    }
-    await this.refreshState().catch((error) => { this.lastError = error.message; });
-    for (const symbol of this.symbols) await this.refreshQuote(symbol).catch(() => {});
+    // Listen first, then bring the broker session up in a retry loop:
+    // dying on a transient login failure made the supervisor restart
+    // the process, and every restart is a fresh WSS upgrade + login
+    // attempt on the broker log. One process retries with backoff
+    // while health reports the session state.
     fs.mkdirSync(path.dirname(this.socketPath), { recursive: true });
     try { fs.unlinkSync(this.socketPath); } catch {}
     await new Promise((resolve, reject) => {
@@ -69,10 +74,34 @@ export class MtUseDaemon {
     this.timers.push(setInterval(() => this.refreshQuotes(), this.quoteIntervalMs));
     this.timers.push(setInterval(() => this.refreshState(), this.stateIntervalMs));
     for (const timer of this.timers) timer.unref?.();
+    this.sessionLoop();
     return this.health();
   }
 
+  async sessionLoop() {
+    let delay = 3_000;
+    while (!this.stopped) {
+      try {
+        if (!this.mock) {
+          await this.client.initialize();
+          await this.client.login({}, { confirm: true });
+        }
+        await this.refreshState().catch((error) => { this.lastError = error.message; });
+        for (const symbol of this.symbols) await this.refreshQuote(symbol).catch(() => {});
+        this.sessionUp = true;
+        this.lastError = null;
+        return;
+      } catch (error) {
+        this.sessionUp = false;
+        this.lastError = error.message;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        delay = Math.min(delay * 2, 60_000);
+      }
+    }
+  }
+
   async stop() {
+    this.stopped = true;
     for (const timer of this.timers) clearInterval(timer);
     for (const socket of this.clients) socket.destroy();
     await new Promise((resolve) => this.server.close(resolve));
@@ -93,6 +122,8 @@ export class MtUseDaemon {
       clients: this.clients.size,
       seq: this.seq,
       last_error: this.lastError,
+      session_up: Boolean(this.sessionUp && this.cache.account),
+      auth_method: this.client?.backend?.lastAuthMethod || null,
       account: withAge(this.cache.account),
     };
   }
@@ -166,6 +197,9 @@ export class MtUseDaemon {
 
   async handle(socket, message) {
     const { id, method, params = {} } = message || {};
+    if (!this.sessionUp && !['health', 'snapshot', 'subscribe'].includes(method)) {
+      throw new MtUseError(`Broker session is not up yet: ${this.lastError || 'starting'}`, { code: 'SESSION_NOT_UP', exitCode: 3 });
+    }
     let result;
     switch (method) {
       case 'health': result = this.health(); break;

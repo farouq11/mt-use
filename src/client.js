@@ -1,5 +1,6 @@
 import { assertNoPasswordParams } from './auth.js';
 import { DirectBackend } from './direct.js';
+import { DaemonBackend, discoverDaemonSocket } from './daemon-backend.js';
 import { MockBackend } from './mock.js';
 import {
   ACCOUNT_TRADE_MODE,
@@ -116,15 +117,26 @@ export class MtUseClient {
     this.maxVolume = Number(options.maxVolume ?? this.env.MT_USE_MAX_VOLUME ?? 1);
     this.timeoutMs = Number(options.timeoutMs ?? this.env.MT_USE_TIMEOUT_MS ?? 30_000);
     this.safety = new SafetyState({ home: options.home, env: this.env });
+    // Backend selection: explicit backend > mock > daemon > direct.
+    // When a daemon socket exists, route through it so CLI/SDK calls
+    // never open a second broker connection (each direct run is a
+    // connect + LOGIN frame). MT_USE_VIA_DAEMON=0 or an explicit
+    // sessionFactory/discovery (tests, embedding) forces direct.
+    const daemonSocket = !this.mock && !options.sessionFactory && !options.discovery
+      && this.env.MT_USE_VIA_DAEMON !== '0'
+      ? discoverDaemonSocket(this.env)
+      : null;
     this.backend = options.backend || (this.mock
       ? new MockBackend({ env: this.env, home: options.home || this.safety.home })
-      : new DirectBackend({
-          env: this.env,
-          home: options.home || this.safety.home,
-          timeoutMs: Math.min(this.timeoutMs, 15_000),
-          discovery: options.discovery,
-          sessionFactory: options.sessionFactory,
-        }));
+      : daemonSocket
+        ? new DaemonBackend({ env: this.env, socketPath: daemonSocket })
+        : new DirectBackend({
+            env: this.env,
+            home: options.home || this.safety.home,
+            timeoutMs: Math.min(this.timeoutMs, 15_000),
+            discovery: options.discovery,
+            sessionFactory: options.sessionFactory,
+          }));
     this.lastEvent = null;
   }
 

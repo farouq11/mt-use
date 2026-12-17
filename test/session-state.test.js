@@ -5,7 +5,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { DirectBackend } from '../src/direct.js';
 import { CMD } from '../src/protocol.js';
-import { loadSessionState } from '../src/session-state.js';
+import { deviceIdPath, loadSessionState, runDir, sessionStatePath } from '../src/session-state.js';
+import { initPayload } from '../src/protocol.js';
+import { upgradeRequestLines, userAgent } from '../src/transport.js';
 
 // Login payload layout (src/protocol.js loginPayload): password wchar at
 // 4 (64 bytes), device ID at 212 (16 bytes), token at 744 (160 bytes).
@@ -132,4 +134,56 @@ test('close keeps the session resumable, explicit logout forgets it', async () =
   await second.backend.login();
   await second.backend.logout();
   assert.equal(loadSessionState(env, 'Broker-Server', 12345), null, 'logout forgets the session');
+});
+
+test('resume state paths anchor to the package run dir, not the CWD', () => {
+  const before = process.cwd();
+  const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'mt-use-cwd-'));
+  try {
+    process.chdir(elsewhere);
+    const session = sessionStatePath({}, 'Broker-Server', 12345);
+    const device = deviceIdPath({}, 'Broker-Server', 12345);
+    assert.ok(path.isAbsolute(session), 'session path is absolute');
+    assert.equal(path.dirname(session), path.dirname(device), 'session and device share one run dir');
+    assert.notEqual(path.dirname(session), path.join(elsewhere, 'run'), 'CWD does not move the state');
+    assert.equal(runDir({ MT_USE_RUN_DIR: '/tmp/fixed-run' }), '/tmp/fixed-run', 'MT_USE_RUN_DIR wins');
+    assert.equal(sessionStatePath({ MT_USE_RUN_DIR: '/tmp/fixed-run' }, 'Broker-Server', 12345),
+      path.join('/tmp/fixed-run', '.session-Broker-Server-12345.json'));
+  } finally {
+    process.chdir(before);
+  }
+});
+
+test('cmd 29 init payload mirrors the login layout up to the URL field', () => {
+  const deviceId = Buffer.alloc(16, 7);
+  const payload = initPayload({ password: 'secret', deviceId });
+  assert.equal(payload.length, 744);
+  assert.equal(payload.subarray(4, 68).toString('utf16le').split('\0')[0], 'secret');
+  assert.deepEqual(payload.subarray(196, 212), deviceId);
+  const resumed = initPayload({ password: '', deviceId });
+  assert.equal(resumed.subarray(4, 68).toString('utf16le').split('\0')[0], '');
+});
+
+test('WSS upgrade matches Chrome exactly: header set and order', () => {
+  const lines = upgradeRequestLines(
+    { host: 'terminal.example.com', port: 443, path: '/terminal' }, 'dGhlIHNhbXBsZSBub25jZQ==', 'wt_dtoken=abc', {},
+  );
+  assert.deepEqual(lines, [
+    'GET /terminal HTTP/1.1',
+    'Host: terminal.example.com',
+    'Connection: Upgrade',
+    'Pragma: no-cache',
+    'Cache-Control: no-cache',
+    'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Upgrade: websocket',
+    'Origin: https://terminal.example.com',
+    'Sec-WebSocket-Version: 13',
+    'Accept-Encoding: gzip, deflate, br, zstd',
+    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+    'Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits',
+    'Cookie: wt_dtoken=abc',
+  ]);
+  const head = lines.join('\r\n');
+  assert.doesNotMatch(head, /mt-use|direct-protocol|Referer|Accept-Language|Sec-CH-UA|Sec-Fetch/);
+  assert.equal(userAgent({ MT_USE_USER_AGENT: 'Custom/1.0' }), 'Custom/1.0', 'env override wins');
 });
